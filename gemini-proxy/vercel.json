@@ -1,0 +1,14 @@
+{
+  "regions": ["hnd1"],
+  "functions": {
+    "api/decisions.js": {
+      "maxDuration": 15
+    }
+  },
+  "rewrites": [
+    {
+      "source": "/v1beta/decisions",
+      "destination": "/api/decisions"
+    }
+  ]
+}

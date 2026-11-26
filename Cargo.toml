@@ -1,0 +1,29 @@
+[package]
+name = "qq-companion-rs"
+version = "1.0.0"
+edition = "2021"
+description = "Lightweight, KV-cache-optimized Rust AI companion bridge for QQ (OneBot 11) with dual-system social awareness, 3-tier memory & relation graph, and native multimodal senses"
+license = "AGPL-3.0-or-later"
+repository = "https://github.com/shu1yue/qq-companion-rs"
+
+[dependencies]
+axum = { version = "0.7", features = ["ws", "json"] }
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+dotenvy = "0.15"
+futures-util = "0.3"
+hex = "0.4"
+rand = "0.8"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+thiserror = "1.0"
+tokio = { version = "1.40", features = ["rt-multi-thread", "macros", "net", "sync", "time", "signal"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+uuid = { version = "1.10", features = ["v4"] }
+
+[dev-dependencies]
+tokio-tungstenite = "0.24"
+tempfile = "3.12"

@@ -1,0 +1,76 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  release-linux-x86_64:
+    name: Verify, Build & Publish GitHub Release
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run architecture gate
+        run: bash scripts/check_arch.sh
+
+      - name: Run cargo clippy (-D warnings)
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Run unit & integration test suite
+        run: cargo test -- --test-threads=4
+
+      - name: Build release binary
+        run: cargo build --release --locked
+
+      - name: Package release archive and checksums
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          PKG="qq-companion-rs-${TAG}-linux-x86_64"
+          mkdir -p "dist/${PKG}"
+          cp target/release/qq-companion-rs "dist/${PKG}/"
+          cp -R prompts "dist/${PKG}/prompts"
+          cp .env.example README.md ARCHITECTURE.md LICENSE "dist/${PKG}/"
+          tar -czf "dist/${PKG}.tar.gz" -C dist "${PKG}"
+          (cd dist && sha256sum "${PKG}.tar.gz" > SHA256SUMS.txt)
+          ls -lh dist/
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          PKG="qq-companion-rs-${TAG}-linux-x86_64"
+          NOTES_FILE="docs/releases/${TAG}.md"
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" "dist/${PKG}.tar.gz" dist/SHA256SUMS.txt --clobber
+          elif [ -f "${NOTES_FILE}" ]; then
+            gh release create "${TAG}" \
+              "dist/${PKG}.tar.gz" dist/SHA256SUMS.txt \
+              --title "qq-companion-rs ${TAG}" \
+              --notes-file "${NOTES_FILE}"
+          else
+            gh release create "${TAG}" \
+              "dist/${PKG}.tar.gz" dist/SHA256SUMS.txt \
+              --title "qq-companion-rs ${TAG}" \
+              --generate-notes
+          fi

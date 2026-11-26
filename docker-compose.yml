@@ -1,0 +1,22 @@
+services:
+  qq-companion-rs:
+    build: .
+    image: qq-companion-rs:latest
+    container_name: qq-companion-rs
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      - BRIDGE_BIND_ADDR=0.0.0.0:8080
+      - DATA_DIR=/data
+    ports:
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - ./data:/data
+      - ./prompts:/app/prompts:ro
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s

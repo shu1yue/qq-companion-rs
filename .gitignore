@@ -1,0 +1,26 @@
+# Build artifacts
+/target/
+**/*.rs.bk
+
+# Runtime data & SQLite WAL/SHM
+/data/
+*.db
+*.db-wal
+*.db-shm
+*.bak
+
+# Local secrets & environment files
+.env
+.env.*
+!.env.example
+
+# Vercel local state
+/gemini-proxy/.vercel/
+/gemini-proxy/node_modules/
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
