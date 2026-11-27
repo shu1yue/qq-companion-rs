@@ -14,28 +14,30 @@ impl BridgeService {
             return false;
         }
         if !msg.mentioned_targets.is_empty() || !msg.mentioned_qqs.is_empty() {
-            if let Some(gid) = msg.group_id.as_deref() {
-                let at_peer_bot = msg
-                    .mentioned_qqs
-                    .iter()
-                    .any(|qq| self.cfg.peer_bot_qq.contains(qq))
-                    || msg.mentioned_targets.iter().any(|t| {
-                        t.strip_prefix("QQ:")
-                            .map(|qq| self.cfg.peer_bot_qq.contains(qq))
-                            .unwrap_or(false)
-                    });
-                if at_peer_bot && !msg.mention_bot {
+            let at_peer_bot = msg
+                .mentioned_qqs
+                .iter()
+                .any(|qq| self.cfg.peer_bot_qq.contains(qq))
+                || msg.mentioned_targets.iter().any(|t| {
+                    t.strip_prefix("QQ:")
+                        .map(|qq| self.cfg.peer_bot_qq.contains(qq))
+                        .unwrap_or(false)
+                });
+            if at_peer_bot && !msg.mention_bot {
+                if let Some(gid) = msg.group_id.as_deref() {
                     self.buffer.mark_peer_bot_activity(gid, step_ts, 12);
                 }
             }
-            if !msg.mention_bot && !is_reply_to_bot && !msg.name_matched {
+            if !msg.mention_bot && !msg.name_matched && (!is_reply_to_bot || at_peer_bot) {
                 self.withdraw_pending_jev_for_other_at(msg, step_ts);
-                let _ = self.store.update_state(
-                    &msg.dedup_key,
-                    "filtered",
-                    Some("explicit_at_other_user"),
-                    step_ts,
-                );
+                let reason = if is_reply_to_bot && at_peer_bot {
+                    "reply_to_bot_but_at_peer_bot"
+                } else {
+                    "explicit_at_other_user"
+                };
+                let _ = self
+                    .store
+                    .update_state(&msg.dedup_key, "filtered", Some(reason), step_ts);
                 return true;
             }
         }

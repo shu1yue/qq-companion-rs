@@ -2465,6 +2465,140 @@ async fn test_v4100_day_night_pacing_voice_inspect_and_distill_guards() {
     assert_eq!(omni_calls.load(Ordering::SeqCst), 1, "Omni 应精确调用 1 次");
 }
 
+/// 16. v1.0.1 生产回归修复：
+///     1) 引用本机消息但显式 `@同行Bot`（且未 `@本机` / 未叫名）-> 直接避让（0 主脑调用，落账 `reply_to_bot_but_at_peer_bot`）；
+///     2) 非 `@` 群聊发送纯 GIF 动图（`sub_type: 0` 但字节头为 `GIF89a`）-> 直接按动态表情包静默拦截（0 Google / 0 Flash / 0 主脑调用）。
+#[tokio::test]
+async fn test_v4101_reply_at_peer_yield_gif_sticker_skip_and_episode_identity() {
+    use axum::http::header;
+    use axum::routing::{get, post};
+    use axum::{Json, Router};
+    use std::collections::HashSet;
+
+    // 最小合法 1x1 GIF89a 二进制（35 字节）
+    const MINI_GIF: &[u8] = &[
+        b'G', b'I', b'F', b'8', b'9', b'a', 0x01, 0x00, 0x01, 0x00, 0x80, 0x00, 0x00, 0xFF,
+        0xFF, 0xFF, 0x00, 0x00, 0x00, 0x2C, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00,
+        0x00, 0x02, 0x02, 0x44, 0x01, 0x00, 0x3B,
+    ];
+    let gif_addr = spawn_http_router(Router::new().route(
+        "/anim_sticker.gif",
+        get(|| async { ([(header::CONTENT_TYPE, "image/gif")], MINI_GIF) }),
+    ))
+    .await;
+    let gif_url = format!("http://{gif_addr}/anim_sticker.gif");
+
+    let jev_hits = Arc::new(AtomicI64::new(0));
+    let jev_hits_c = jev_hits.clone();
+    let jev_addr = spawn_http_router(Router::new().route(
+        "/v1beta/decisions",
+        post(move |Json(_body): Json<Value>| {
+            let h = jev_hits_c.clone();
+            async move {
+                h.fetch_add(1, Ordering::SeqCst);
+                Json(json!({ "answers": {} }))
+            }
+        }),
+    ))
+    .await;
+
+    let tmp = TempDir::new().unwrap();
+    let grp_vcp = MockVcpState::new("收到收到");
+    let grp_url = spawn_mock_vcp(grp_vcp.clone()).await;
+    let priv_url = spawn_mock_vcp(MockVcpState::new("ok")).await;
+
+    let mut cfg = make_test_config(&tmp, priv_url, grp_url);
+    cfg.vcp_group_agent = "qwen4-max".to_string();
+    cfg.vcp_group_casual_agent = "qwen4-max".to_string();
+    cfg.vcp_vision_agent = "qwen3.7-flash".to_string();
+    cfg.jev_google_endpoint = format!("http://{jev_addr}/v1beta/decisions");
+    cfg.jev_google_api_key = "test-goog".to_string();
+    cfg.peer_bot_qq = HashSet::from(["77778".to_string()]);
+    cfg.enable_image = true;
+    cfg.user_cooldown_seconds = 0;
+    cfg.group_burst_cooldown_seconds = 0;
+
+    let store = Store::open(&cfg.data_dir, cfg.timezone_offset_hours).unwrap();
+    let fake_now = Arc::new(AtomicI64::new(1_795_700_000));
+    let clock = fake_now.clone();
+    let svc = BridgeService::new(cfg.clone(), store.clone())
+        .unwrap()
+        .with_test_hooks(
+            Arc::new(move || clock.load(Ordering::SeqCst)),
+            Arc::new(|_| Some(0.01)),
+            Duration::from_secs(2),
+        );
+    let addr = spawn_bridge(svc).await;
+    let mut ws = connect_test_ws(addr, &cfg.onebot_token, 9501).await;
+
+    // 1) 先让 Bot 发一条消息（message_id=9501）
+    ws.send_event(json!({
+        "post_type": "message", "message_type": "group", "group_id": 70001,
+        "message_id": 9499, "user_id": 20001, "time": fake_now.load(Ordering::SeqCst),
+        "sender": { "card": "小周" },
+        "message": [
+            { "type": "at", "data": { "qq": "10001" } },
+            { "type": "text", "data": { "text": " 你吃蛋糕吗" } }
+        ]
+    }));
+    let _ = ws.recv_outbound().await;
+    let calls_after_bot_reply = grp_vcp.call_count();
+    let jev_after_bot_reply = jev_hits.load(Ordering::SeqCst);
+
+    // 2) 群友引用 Bot 刚发的消息 9501，同时显式 @同行Bot(BotB 77778)“你看看人家”（未 @本机 且未叫名）
+    fake_now.fetch_add(10, Ordering::SeqCst);
+    ws.send_event(json!({
+        "post_type": "message", "message_type": "group", "group_id": 70001,
+        "message_id": 9502, "user_id": 20001, "time": fake_now.load(Ordering::SeqCst),
+        "sender": { "card": "小周" },
+        "message": [
+            { "type": "reply", "data": { "id": "9501" } },
+            { "type": "at", "data": { "qq": "77778", "name": "BotB" } },
+            { "type": "text", "data": { "text": " 你看看人家" } }
+        ]
+    }));
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert_eq!(
+        grp_vcp.call_count(),
+        calls_after_bot_reply,
+        "引用本机但显式 @同行Bot 时应直接礼貌避让，绝不白调主脑"
+    );
+    assert_eq!(
+        store.get_ledger_state("group:70001:msg:9502").unwrap(),
+        Some((
+            "filtered".to_string(),
+            Some("reply_to_bot_but_at_peer_bot".to_string())
+        ))
+    );
+
+    // 3) 推进 120s 过硬冷却，群友未 @ 发送纯 GIF 动图（sub_type=0）-> 直接静默拦截，不调 Google 也不降级给 Flash/主脑
+    fake_now.fetch_add(120, Ordering::SeqCst);
+    ws.send_event(json!({
+        "post_type": "message", "message_type": "group", "group_id": 70001,
+        "message_id": 9503, "user_id": 20002, "time": fake_now.load(Ordering::SeqCst),
+        "sender": { "card": "老林" },
+        "message": [{ "type": "image", "data": { "file": "anim_sticker.gif", "url": gif_url, "sub_type": 0 } }]
+    }));
+    tokio::time::sleep(Duration::from_millis(180)).await;
+    assert_eq!(
+        grp_vcp.call_count(),
+        calls_after_bot_reply,
+        "未 @ 纯 GIF 动图绝不能降级给 Flash 绕过表情包门禁唤醒主脑"
+    );
+    assert_eq!(
+        jev_hits.load(Ordering::SeqCst),
+        jev_after_bot_reply,
+        "未 @ 纯 GIF 动图应前置静默拦截，连 Google Decisions 都不必白打"
+    );
+    assert_eq!(
+        store.get_ledger_state("group:70001:msg:9503").unwrap(),
+        Some((
+            "no_reply".to_string(),
+            Some("group_random_gif_sticker_skip".to_string())
+        ))
+    );
+}
+
 
 
 

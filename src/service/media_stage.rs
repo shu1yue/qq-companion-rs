@@ -356,6 +356,24 @@ impl BridgeService {
         {
             return Some(None);
         }
+        if effective_text.trim().is_empty()
+            && resolved_images
+                .iter()
+                .filter(|img| !img.is_sticker)
+                .all(|img| img.mime == "image/gif")
+        {
+            info!(
+                msg_id = %msg.platform_message_id,
+                "未 @ 的纯 GIF 动图按动态表情包静默拦截，不再降级给视觉 Flash 主动晒图"
+            );
+            let _ = self.store.update_state(
+                &msg.dedup_key,
+                "no_reply",
+                Some("group_random_gif_sticker_skip"),
+                self.now_ts(),
+            );
+            return None;
+        }
         let Some(jev_client) = self.jev.as_ref().filter(|j| j.supports_multimodal()) else {
             return Some(None);
         };
@@ -434,17 +452,24 @@ impl BridgeService {
                         && img.byte_len <= 2_400_000
                         && matches!(img.mime, "image/jpeg" | "image/png" | "image/webp")
                 });
-                let has_real_photo = resolved_images.iter().any(|img| !img.is_sticker);
-                // 若因 >2.4MB 原图/GIF 导致 Google 门禁不支持，则优雅降级给百炼视觉 Flash 复审，不硬杀回复；
-                // 若是文本读空气已放行但引用了表情包，同样放行继续文本回复。
-                if !has_google_supported && has_real_photo && !self.cfg.vcp_vision_agent.trim().is_empty() {
+                let has_oversized_static_photo = resolved_images.iter().any(|img| {
+                    !img.is_sticker
+                        && img.byte_len > 2_400_000
+                        && matches!(img.mime, "image/jpeg" | "image/png" | "image/webp")
+                });
+                // 仅 >2.4MB 的真实静态原图平滑降级给视觉 Flash 复审；纯 GIF 动图绝不绕过表情包门禁；
+                // 若是文本读空气已放行但附带/引用了表情包或 GIF，则继续文本回复。
+                if !has_google_supported
+                    && has_oversized_static_photo
+                    && !self.cfg.vcp_vision_agent.trim().is_empty()
+                {
                     info!(
                         msg_id = %msg.platform_message_id,
-                        "图片超 2.4MB 或为 GIF，Google 晒图门禁平滑降级给视觉 Flash 初筛"
+                        "静态原图超 2.4MB，Google 晒图门禁平滑降级给视觉 Flash 初筛"
                     );
                     return Some(None);
                 }
-                if !has_real_photo && !effective_text.trim().is_empty() {
+                if !has_oversized_static_photo && !effective_text.trim().is_empty() {
                     return Some(None);
                 }
                 warn!(
