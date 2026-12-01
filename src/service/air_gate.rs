@@ -32,15 +32,15 @@ impl BridgeService {
         }
         let ctx = self.collect_air_gate_context(&gid, step_ts);
 
-        let is_short_photo_caption = !entry.latest_msg.is_pure_forward
+        let is_pure_photo_only = !entry.latest_msg.is_pure_forward
             && self.cfg.enable_image
             && entry.merged_images.iter().any(|m| !m.is_sticker)
             && !entry.has_voice_record
-            && entry.latest_msg.text.trim().chars().count() <= 16;
+            && entry.latest_msg.text.trim().is_empty();
         if !ctx.followup_was_active
             && !entry.latest_msg.name_matched
             && !entry.is_peer_bot
-            && (!entry.eligible_for_random || is_short_photo_caption)
+            && (!entry.eligible_for_random || is_pure_photo_only)
         {
             self.handle_pure_photo_shortcut(&gid, entry, &ctx, step_ts)
                 .await;
@@ -159,12 +159,14 @@ impl BridgeService {
             &self.cfg.vcp_group_base_url,
             &self.cfg.vcp_group_agent,
         );
-        let can_screen_photo = (is_ds_group
-            && self
-                .jev
-                .as_ref()
-                .is_some_and(|j| j.supports_multimodal()))
-            || !self.cfg.vcp_vision_agent.trim().is_empty();
+        let has_dedicated_casual = !self.cfg.vcp_group_casual_agent.trim().is_empty()
+            && self.cfg.vcp_group_casual_agent != self.cfg.vcp_group_agent;
+        let can_screen_photo = self
+            .jev
+            .as_ref()
+            .is_some_and(|j| j.supports_multimodal())
+            || (is_ds_group && !self.cfg.vcp_vision_agent.trim().is_empty())
+            || (!is_ds_group && has_dedicated_casual);
         let has_real_photo = !msg.is_pure_forward
             && can_screen_photo
             && self.cfg.enable_image

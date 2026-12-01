@@ -252,6 +252,7 @@ impl GroupContextBuffer {
         burst_cooldown_secs: i64,
         trigger: TriggerKind,
         allow_open_followup: bool,
+        in_existing_followup: bool,
     ) {
         let mut guard = lock_unpoisoned(&self.followup);
         let st = guard.entry(group_id.to_string()).or_default();
@@ -277,7 +278,7 @@ impl GroupContextBuffer {
         }
 
         st.last_partner_id = partner_sender_id.to_string();
-        if trigger == TriggerKind::GroupFollowUp {
+        if trigger == TriggerKind::GroupFollowUp && in_existing_followup {
             st.turns_used = st.turns_used.saturating_add(1);
             if st.turns_used >= st.max_turns.max(1) {
                 st.active_until_ts = 0;
@@ -291,6 +292,12 @@ impl GroupContextBuffer {
                 // 多轮追问仍在额度内时自动续期保温窗，防止模型思考/联网耗时把 45s 吃光
                 st.active_until_ts = now_ts + window_secs;
             }
+        } else if trigger == TriggerKind::GroupFollowUp {
+            // 隐式隔空点名开启的新对话入口：新建保温窗，绝不误累旧轮数或直接打进 45s 全群冷却
+            st.turns_used = 0;
+            st.max_turns = max_turns;
+            st.active_until_ts = now_ts + window_secs;
+            st.window_opened_by_mention = false;
         } else if trigger == TriggerKind::GroupRandom {
             st.turns_used = 0;
             st.max_turns = max_turns.min(1);

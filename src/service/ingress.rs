@@ -318,6 +318,7 @@ impl BridgeService {
                 msg,
                 Some(fallback_trig),
                 false,
+                false,
                 &segments,
                 None,
                 day_ts,

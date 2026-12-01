@@ -40,11 +40,11 @@ pub(super) struct DashScopeSearchOptions {
 }
 
 #[derive(Debug, Serialize)]
-pub(super) struct ChatCompletionRequest {
-    pub(super) model: String,
-    pub(super) messages: Vec<ChatMessage>,
+pub(super) struct ChatCompletionRequest<'a> {
+    pub(super) model: &'a str,
+    pub(super) messages: &'a [ChatMessage],
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) tools: Option<Vec<Value>>,
+    pub(super) tools: Option<&'a [Value]>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) tool_choice: Option<Value>,
     pub(super) stream: bool,
@@ -56,7 +56,7 @@ pub(super) struct ChatCompletionRequest {
     pub(super) enable_search: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) search_options: Option<DashScopeSearchOptions>,
-    pub(super) user: String,
+    pub(super) user: &'a str,
 }
 
 #[derive(Debug, Clone, Serialize)]

@@ -321,6 +321,12 @@ impl GroupContextBuffer {
                 continue;
             }
             if is_pure_sticker_content(&item.content) {
+                // 保持首条 `[表情包]` 原文字节不变（绝不原地改写为 `[表情包 ×N]` 击穿已缓存 KV 前缀），
+                // 仅静默折叠紧随其后的同一发言人连续纯表情包刷屏。
+                lines.push(format!(
+                    "[{time_str}] {}(QQ:{}): {}",
+                    item.sender_name, item.sender_id, item.content
+                ));
                 let mut count = 1usize;
                 while i + count < items.len() {
                     let next = &items[i + count];
@@ -332,17 +338,6 @@ impl GroupContextBuffer {
                     } else {
                         break;
                     }
-                }
-                if count > 1 {
-                    lines.push(format!(
-                        "[{time_str}] {}(QQ:{}): [表情包 ×{count}]",
-                        item.sender_name, item.sender_id
-                    ));
-                } else {
-                    lines.push(format!(
-                        "[{time_str}] {}(QQ:{}): {}",
-                        item.sender_name, item.sender_id, item.content
-                    ));
                 }
                 i += count;
                 continue;
@@ -425,7 +420,9 @@ mod tests {
         sbuf.push("g2", sample_entry(3, "s3", "100", 1002, "[表情包]"));
         sbuf.push("g2", sample_entry(4, "s4", "200", 1003, "哈哈"));
         let formatted = sbuf.format_for_prompt("g2", 20);
-        assert!(formatted.contains("[表情包 ×3]"));
+        assert!(formatted.contains(": [表情包]\n"));
+        assert!(!formatted.contains("[表情包 ×"));
+        assert_eq!(formatted.matches("[表情包]").count(), 1);
         assert!(formatted.contains("哈哈"));
     }
 

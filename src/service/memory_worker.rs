@@ -1,7 +1,11 @@
-use super::heuristics::{contains_banned_owner_label, contains_pii, is_memory_meta_chatter};
+use super::heuristics::{
+    contains_banned_owner_label, contains_pii, is_memory_meta_chatter, is_substantive_human_message,
+};
 use super::memory_guard::{
-    is_cross_user_summary_bleed, is_peer_bot_misattributed_to_self, sanitize_combined_aliases,
-    sanitize_distilled_topic_key, scrub_cross_user_alias_claims_in_summary,
+    is_blocked_note_fields, is_blocked_profile_fields, is_cross_user_summary_bleed,
+    is_invalid_alias_note, is_peer_bot_misattributed_to_self, record_accepted_profile_in_place,
+    sanitize_combined_aliases, sanitize_distilled_topic_key,
+    scrub_cross_user_alias_claims_in_summary,
 };
 use super::BridgeService;
 use crate::config::BridgeConfig;
@@ -137,7 +141,7 @@ impl BridgeService {
         tokio::spawn(async move {
             let _guard = inflight_guard;
             let mut cur_explicit = explicit;
-            for _pass in 0..2 {
+            for _pass in 0..3 {
                 let state = svc.store.get_memory_distill_state(&scope).unwrap_or_default();
                 let rows = svc
                     .store
@@ -147,7 +151,6 @@ impl BridgeService {
                     break;
                 }
                 let max_id = rows.last().map(|r| r.id).unwrap_or(state.last_msg_id);
-                let remaining = state.pending_count.saturating_sub(rows.len());
                 let now_ts = svc.now_ts();
                 let substantive_count = rows
                     .iter()
@@ -160,17 +163,19 @@ impl BridgeService {
                     .memory_distill_batch_size
                     .clamp(2, MIN_SUBSTANTIVE_HUMAN_MSGS_FOR_AUTO_DISTILL);
 
-                if !cur_explicit && substantive_count < min_sub {
-                    let _ = svc
+                let remaining = if !cur_explicit && substantive_count < min_sub {
+                    let rem = svc
                         .store
-                        .advance_memory_distill_state_remaining(&scope, max_id, remaining, now_ts);
+                        .advance_memory_distill_state_consumed(&scope, max_id, rows.len(), now_ts)
+                        .unwrap_or(0);
                     info!(
                         scope = %scope,
                         fetched = rows.len(),
                         substantive = substantive_count,
-                        remaining = remaining,
+                        remaining = rem,
                         "本批有效人类消息不足阈值，已推进水位线并跳过记忆提炼 LLM 调用"
                     );
+                    rem
                 } else {
                     let offset = local_fixed_offset(svc.cfg.timezone_offset_hours);
                     let bot_name = svc.cfg.bot_primary_name();
@@ -217,14 +222,20 @@ impl BridgeService {
                             let _ = svc.store.record_distill_usage(&usage, now_ts);
                             let (p_cnt, n_cnt, r_cnt) =
                                 svc.apply_distilled_batch(&scope, batch, now_ts, cur_explicit);
-                            let _ = svc
+                            let rem = svc
                                 .store
-                                .advance_memory_distill_state_remaining(&scope, max_id, remaining, now_ts);
+                                .advance_memory_distill_state_consumed(
+                                    &scope,
+                                    max_id,
+                                    rows.len(),
+                                    now_ts,
+                                )
+                                .unwrap_or(0);
                             info!(
                                 scope = %scope,
                                 explicit = cur_explicit,
                                 fetched = rows.len(),
-                                remaining = remaining,
+                                remaining = rem,
                                 profiles = p_cnt,
                                 notes = n_cnt,
                                 relations = r_cnt,
@@ -232,6 +243,7 @@ impl BridgeService {
                                 out_tokens = usage.output_tokens,
                                 "后台群聊长期记忆提炼落盘完成"
                             );
+                            rem
                         }
                         Err(err) => {
                             let _ = svc.store.touch_memory_distill_backoff(&scope, now_ts);
@@ -243,9 +255,15 @@ impl BridgeService {
                             break;
                         }
                     }
-                }
+                };
                 if lock_unpoisoned(&svc.explicit_distill_pending).remove(&scope) {
                     cur_explicit = true;
+                    continue;
+                }
+                if rows.len() >= DISTILL_FETCH_BATCH_CAP
+                    && remaining >= svc.cfg.memory_distill_batch_size
+                {
+                    cur_explicit = false;
                     continue;
                 }
                 break;
@@ -271,7 +289,7 @@ impl BridgeService {
         tokio::spawn(async move {
             let _guard = inflight_guard;
             let mut cur_explicit = explicit;
-            for _pass in 0..2 {
+            for _pass in 0..3 {
                 let state = svc.store.get_memory_distill_state(&scope).unwrap_or_default();
                 let turns = svc
                     .store
@@ -281,7 +299,7 @@ impl BridgeService {
                     break;
                 }
                 let max_id = turns.last().map(|t| t.id).unwrap_or(state.last_msg_id);
-                let remaining = state.pending_count.saturating_sub(turns.len() / 2);
+                let consumed = turns.len().div_ceil(2);
                 let now_ts = svc.now_ts();
                 let substantive_count = turns
                     .iter()
@@ -291,13 +309,16 @@ impl BridgeService {
                     })
                     .count();
 
-                if !cur_explicit && substantive_count < MIN_SUBSTANTIVE_PRIVATE_TURNS_FOR_AUTO_DISTILL {
-                    let _ = svc
-                        .store
-                        .advance_memory_distill_state_remaining(&scope, max_id, remaining, now_ts);
+                let remaining = if !cur_explicit
+                    && substantive_count < MIN_SUBSTANTIVE_PRIVATE_TURNS_FOR_AUTO_DISTILL
+                {
+                    svc.store
+                        .advance_memory_distill_state_consumed(&scope, max_id, consumed, now_ts)
+                        .unwrap_or(0)
                 } else {
                     let bot_name = svc.cfg.bot_primary_name();
-                    let resolved_owner_name = resolve_private_owner_name(&svc.store, &scope, &owner_id, &owner_name);
+                    let resolved_owner_name =
+                        resolve_private_owner_name(&svc.store, &scope, &owner_id, &owner_name);
                     let transcript: String = turns
                         .iter()
                         .map(|t| {
@@ -324,13 +345,20 @@ impl BridgeService {
                             let _ = svc.store.record_distill_usage(&usage, now_ts);
                             let (p_cnt, n_cnt, r_cnt) =
                                 svc.apply_distilled_batch(&scope, batch, now_ts, cur_explicit);
-                            let _ = svc
+                            let rem = svc
                                 .store
-                                .advance_memory_distill_state_remaining(&scope, max_id, remaining, now_ts);
+                                .advance_memory_distill_state_consumed(
+                                    &scope,
+                                    max_id,
+                                    consumed,
+                                    now_ts,
+                                )
+                                .unwrap_or(0);
                             info!(
                                 scope = %scope,
                                 explicit = cur_explicit,
                                 fetched = turns.len(),
+                                remaining = rem,
                                 profiles = p_cnt,
                                 notes = n_cnt,
                                 relations = r_cnt,
@@ -338,6 +366,7 @@ impl BridgeService {
                                 out_tokens = usage.output_tokens,
                                 "后台私聊长期记忆提炼落盘完成"
                             );
+                            rem
                         }
                         Err(err) => {
                             let _ = svc.store.touch_memory_distill_backoff(&scope, now_ts);
@@ -349,9 +378,13 @@ impl BridgeService {
                             break;
                         }
                     }
-                }
+                };
                 if lock_unpoisoned(&svc.explicit_distill_pending).remove(&scope) {
                     cur_explicit = true;
+                    continue;
+                }
+                if turns.len() >= DISTILL_FETCH_BATCH_CAP && remaining >= PRIVATE_AUTO_DISTILL_TURNS {
+                    cur_explicit = false;
                     continue;
                 }
                 break;
@@ -386,21 +419,14 @@ impl BridgeService {
         let mut r_cnt = 0usize;
         let mut static_changed = false;
 
-        let existing_profiles = self.store.list_memory_profiles(scope).unwrap_or_default();
+        let mut existing_profiles = self.store.list_memory_profiles(scope).unwrap_or_default();
         let dyn_peer_names = self.resolve_dyn_peer_names(scope);
 
         let mut accepted_summaries: Vec<(String, String)> = Vec::new();
         for p in batch.profiles {
             let uid = p.user_id.trim();
             if !is_allowed_profile_uid(uid, &self.cfg)
-                || contains_pii(&p.display_name)
-                || contains_pii(&p.aliases)
-                || contains_pii(&p.summary)
-                || contains_banned_owner_label(&p.display_name)
-                || contains_banned_owner_label(&p.aliases)
-                || contains_banned_owner_label(&p.summary)
-                || is_memory_meta_chatter(&p.aliases)
-                || is_memory_meta_chatter(&p.summary)
+                || is_blocked_profile_fields(&p.display_name, &p.aliases, &p.summary)
             {
                 warn!(scope = %scope, user_id = %uid, "记忆落盘护栏拦截不合规人物档案");
                 continue;
@@ -419,6 +445,7 @@ impl BridgeService {
                 old_aliases,
                 &p.aliases,
                 uid,
+                &p.display_name,
                 &existing_profiles,
                 &self.cfg.bot_aliases,
                 &dyn_peer_names,
@@ -442,6 +469,15 @@ impl BridgeService {
                 Ok(true) => {
                     p_cnt += 1;
                     static_changed = true;
+                    record_accepted_profile_in_place(
+                        &mut existing_profiles,
+                        scope,
+                        uid,
+                        &p.display_name,
+                        &safe_aliases,
+                        &clean_summary,
+                        now_ts,
+                    );
                     accepted_summaries.push((uid.to_string(), clean_summary));
                 }
                 Ok(false) => {}
@@ -452,15 +488,8 @@ impl BridgeService {
         for n in batch.notes {
             let clean_topic_key = sanitize_distilled_topic_key(&n.topic_key);
             if clean_topic_key.is_empty()
-                || contains_pii(&clean_topic_key)
-                || contains_pii(&n.content)
-                || contains_pii(&n.keywords)
-                || contains_banned_owner_label(&clean_topic_key)
-                || contains_banned_owner_label(&n.content)
-                || contains_banned_owner_label(&n.keywords)
-                || is_memory_meta_chatter(&clean_topic_key)
-                || is_memory_meta_chatter(&n.content)
-                || is_memory_meta_chatter(&n.keywords)
+                || is_blocked_note_fields(&clean_topic_key, &n.content, &n.keywords)
+                || is_invalid_alias_note(&clean_topic_key, &n.content, &dyn_peer_names)
             {
                 warn!(scope = %scope, topic_key = %n.topic_key, "记忆落盘护栏拦截不合规笔记");
                 continue;
@@ -488,8 +517,8 @@ impl BridgeService {
 
         for rel in batch.relations.into_iter().take(6) {
             let (Some(na), Some(nb)) = (
-                normalize_relation_node(&rel.from_id, &self.cfg.bot_qq),
-                normalize_relation_node(&rel.to_id, &self.cfg.bot_qq),
+                normalize_relation_node(&rel.from_id, &self.cfg.bot_qq, &self.cfg.bot_aliases),
+                normalize_relation_node(&rel.to_id, &self.cfg.bot_qq, &self.cfg.bot_aliases),
             ) else {
                 continue;
             };
@@ -553,44 +582,4 @@ pub(super) fn is_allowed_profile_uid(uid: &str, cfg: &BridgeConfig) -> bool {
         && uid != cfg.bot_qq
         && !cfg.peer_bot_qq.contains(uid)
         && !cfg.blocked_bot_qq.contains(uid)
-}
-
-pub(super) fn is_substantive_human_message(
-    sender_id: &str,
-    is_bot_self: bool,
-    content: &str,
-    cfg: &BridgeConfig,
-) -> bool {
-    if is_bot_self
-        || sender_id == cfg.bot_qq
-        || cfg.peer_bot_qq.contains(sender_id)
-        || cfg.blocked_bot_qq.contains(sender_id)
-    {
-        return false;
-    }
-    let mut s = content.trim();
-    loop {
-        let trimmed = s.trim_start();
-        if let Some(rest) = trimmed
-            .strip_prefix("[回复 ")
-            .or_else(|| trimmed.strip_prefix("[对 "))
-        {
-            if let Some(close) = rest.find(']') {
-                s = &rest[close + 1..];
-                continue;
-            }
-        }
-        s = trimmed;
-        break;
-    }
-    let cleaned = s
-        .replace("[未查看的历史图片]", "")
-        .replace("[图片]", "")
-        .replace("[表情包]", "")
-        .replace("[动画表情]", "")
-        .replace("[表情]", "")
-        .replace("[语音]", "")
-        .replace("[视频]", "")
-        .replace("[文件]", "");
-    cleaned.trim().chars().count() > 3
 }

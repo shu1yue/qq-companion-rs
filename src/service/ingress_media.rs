@@ -1,8 +1,10 @@
 use super::heuristics::{attach_thread_markers, build_media_label};
 use super::BridgeService;
 use crate::models::{MediaAttachment, MediaKind, NormalizedMessage, Scene};
-use crate::normalizer::{summarize_forward_nodes_with_media, summarize_onebot_msg_data};
-use crate::video::{extract_bili_ref, BiliRef, MediaTarget};
+use crate::normalizer::{
+    matches_bot_alias, summarize_forward_nodes_with_media, summarize_onebot_msg_data,
+};
+use crate::video::{extract_bili_ref, extract_media_id_token, BiliRef, MediaTarget};
 use std::time::Duration;
 use tracing::{info, warn};
 
@@ -49,10 +51,12 @@ impl BridgeService {
         );
         msg.text = format!("（语音消息）：{clean_ptt}");
         let lower_ptt = clean_ptt.to_lowercase();
-        if self.cfg.bot_aliases.iter().any(|a| {
-            let al = a.trim().to_lowercase();
-            !al.is_empty() && lower_ptt.contains(&al)
-        }) {
+        if self
+            .cfg
+            .bot_aliases
+            .iter()
+            .any(|a| matches_bot_alias(&lower_ptt, &a.to_lowercase()))
+        {
             msg.name_matched = true;
             *direct_trigger = true;
             *eligible_for_random = false;
@@ -178,10 +182,21 @@ impl BridgeService {
             && summary
                 .as_deref()
                 .is_some_and(|s| s.contains("[图片]") || s.contains("[未查看的历史图片]"));
+        let quoted_media_missing = summary
+            .as_deref()
+            .and_then(extract_media_id_token)
+            .is_some_and(|mid| {
+                self.vcp
+                    .video_relay()
+                    .is_some_and(|vr| vr.registry().find(scope, &mid).is_none())
+            });
         let need_get_msg_for_voice = self.cfg.enable_video
             && summary.as_deref().is_some_and(|s| {
-                (s.contains("[语音]") || s.contains("[语音转写:") || s.contains("（语音消息）"))
-                    && !s.contains("[媒体#M")
+                let is_voice = s.contains("[语音]")
+                    || s.contains("[语音转写:")
+                    || s.contains("（语音消息）")
+                    || s.contains("| QQ语音]");
+                is_voice && (!s.contains("[媒体#M") || quoted_media_missing)
             });
         let mut quoted_record_file: Option<String> = None;
         if summary.is_none() || need_get_msg_for_hydrated_img || need_get_msg_for_voice {
@@ -245,8 +260,16 @@ impl BridgeService {
                     now_ts,
                 );
                 if let Some(ref mut s) = summary {
-                    if !s.contains("[媒体#M") {
-                        s.push_str(&format!(" [媒体#{mid} | QQ语音]"));
+                    let new_badge = format!("[媒体#{mid} | QQ语音]");
+                    if let Some(old_mid) = extract_media_id_token(s) {
+                        let old_badge = format!("[媒体#{old_mid} | QQ语音]");
+                        if s.contains(&old_badge) {
+                            *s = s.replace(&old_badge, &new_badge);
+                        } else if !s.contains("[媒体#M") {
+                            s.push_str(&format!(" {new_badge}"));
+                        }
+                    } else {
+                        s.push_str(&format!(" {new_badge}"));
                     }
                 }
             }

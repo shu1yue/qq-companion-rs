@@ -1,11 +1,25 @@
-use super::heuristics::{contains_banned_owner_label, contains_pii, is_memory_meta_chatter};
-use super::memory_guard::{sanitize_episode_keywords, sanitize_episode_summary};
-use super::memory_worker::{is_substantive_human_message, InflightScopeGuard};
+use super::heuristics::{
+    contains_banned_owner_label, contains_pii, is_memory_meta_chatter, is_substantive_human_message,
+};
+use super::memory_guard::{
+    split_alias_tokens, PEER_BOT_RESERVED_ALIASES, SELF_BOT_RESERVED_ALIASES,
+};
+use super::memory_worker::InflightScopeGuard;
 use super::BridgeService;
 use crate::models::Scene;
 use crate::util::local_fixed_offset;
 use chrono::TimeZone;
+use std::collections::HashSet;
 use tracing::{info, warn};
+
+const EPISODE_STOPWORD_KEYWORDS: &[&str] = &[
+    "聊天", "闲聊", "调侃", "吐槽", "群友", "图片", "疑惑", "玩梗", "讨论", "互动", "表情包",
+];
+const EPISODE_OPS_NOISE_KEYWORDS: &[&str] = &[
+    "token", "缓存", "ttl", "缓存命中率", "记忆蒸馏", "bot架构", "提示词", "prompt", "碳消耗",
+    "kv缓存", "api账单", "反代", "思维链",
+];
+const MAX_EPISODE_KEYWORDS: usize = 8;
 
 const MIN_SUBSTANTIVE_MSGS_FOR_EPISODE_FOLD: usize = 4;
 const MIN_SUBSTANTIVE_MSGS_NO_BOT_GROUP_FOLD: usize = 8;
@@ -99,6 +113,7 @@ impl BridgeService {
                 {
                     Ok((folded, usage)) => {
                         let _ = svc.store.record_distill_usage(&usage, now_ts);
+                        let dyn_peer_names = svc.resolve_dyn_peer_names(&scope);
                         let (ep_summary, ep_kw) = folded
                             .episode
                             .filter(|ep| {
@@ -118,6 +133,7 @@ impl BridgeService {
                                         &ep.keywords,
                                         &bot_name,
                                         &svc.cfg.bot_aliases,
+                                        &dyn_peer_names,
                                     ),
                                 )
                             })
@@ -273,4 +289,61 @@ impl BridgeService {
             })
         }
     }
+}
+
+/// 规范化阶段胶囊摘要：去除 `{bot_name}(我)` 这种第一人称括号混写，统一称呼 `{bot_name}`。
+pub(super) fn sanitize_episode_summary(summary: &str, bot_name: &str) -> String {
+    let trimmed = summary.trim();
+    if trimmed.is_empty() || bot_name.trim().is_empty() {
+        return trimmed.to_string();
+    }
+    trimmed
+        .replace(&format!("{bot_name}(我)"), bot_name)
+        .replace(&format!("{bot_name}（我）"), bot_name)
+}
+
+/// 去重并净化阶段胶囊关键词：去重、剔除机器人自身与同行 Bot 别名及运维开发杂词；
+/// 剩余有效实体词 >= 3 个时顺手滤掉过泛水词，并最多保留 8 个词。
+pub(super) fn sanitize_episode_keywords(
+    raw: &str,
+    bot_name: &str,
+    bot_aliases: &[String],
+    peer_bot_names: &[String],
+) -> String {
+    let mut banned: HashSet<String> = SELF_BOT_RESERVED_ALIASES
+        .iter()
+        .chain(PEER_BOT_RESERVED_ALIASES.iter())
+        .map(|s| s.to_ascii_lowercase())
+        .collect();
+    if !bot_name.trim().is_empty() {
+        banned.insert(bot_name.trim().to_ascii_lowercase());
+    }
+    for a in bot_aliases.iter().chain(peer_bot_names.iter()) {
+        let low = a.trim().to_ascii_lowercase();
+        if !low.is_empty() {
+            banned.insert(low);
+        }
+    }
+    let mut deduped: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for tok in split_alias_tokens(raw) {
+        let low = tok.to_ascii_lowercase();
+        let is_ops_noise = EPISODE_OPS_NOISE_KEYWORDS.iter().any(|k| low.contains(k));
+        if banned.contains(&low) || is_ops_noise || !seen.insert(low) {
+            continue;
+        }
+        deduped.push(tok.to_string());
+    }
+    let substantive: Vec<String> = deduped
+        .iter()
+        .filter(|t| !EPISODE_STOPWORD_KEYWORDS.contains(&t.as_str()))
+        .cloned()
+        .collect();
+    let mut out = if substantive.len() >= 3 {
+        substantive
+    } else {
+        deduped
+    };
+    out.truncate(MAX_EPISODE_KEYWORDS);
+    out.join(",")
 }

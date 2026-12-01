@@ -1,14 +1,130 @@
+use super::heuristics::{contains_banned_owner_label, contains_pii, is_memory_meta_chatter};
 use crate::store::MemoryProfileRecord;
 use std::collections::HashSet;
 
 const EXTRA_PEER_BOT_TOKENS: &[&str] = &["grok", "gemini", "claude", "chatgpt"];
-const PEER_BOT_RESERVED_ALIASES: &[&str] = &[
+pub(super) const PEER_BOT_RESERVED_ALIASES: &[&str] = &[
     "grok", "gemini", "claude", "chatgpt", "deepseek", "kimi",
 ];
-const SELF_BOT_RESERVED_ALIASES: &[&str] = &["小星", "星澜"];
+pub(super) const SELF_BOT_RESERVED_ALIASES: &[&str] = &["小星", "星澜"];
 const GENERIC_NON_ALIAS_TERMS: &[&str] = &[
     "好姐妹", "姐妹", "兄弟", "哥们", "人类", "群友", "群主", "管理员", "机器人", "伙伴",
 ];
+const TRANSIENT_SUMMARY_PHRASES: &[&str] = &[
+    "本次聊天", "本次对话", "今天刚刚", "刚在群里", "刚才在群里",
+];
+const PEER_BOT_INTERACTION_VERBS: &[&str] = &[
+    "请教", "称赞", "夸赞", "夸奖", "互怼", "调教", "指挥", "吐槽", "对话", "交流", "问", "让",
+];
+const MAX_ALIASES_PER_USER: usize = 6;
+const MAX_ALIAS_CHARS: usize = 6;
+
+pub(super) fn is_blocked_profile_fields(display_name: &str, aliases: &str, summary: &str) -> bool {
+    contains_pii(display_name)
+        || contains_pii(aliases)
+        || contains_pii(summary)
+        || contains_banned_owner_label(display_name)
+        || contains_banned_owner_label(aliases)
+        || contains_banned_owner_label(summary)
+        || is_memory_meta_chatter(aliases)
+        || is_memory_meta_chatter(summary)
+}
+
+pub(super) fn is_blocked_note_fields(topic_key: &str, content: &str, keywords: &str) -> bool {
+    contains_pii(topic_key)
+        || contains_pii(content)
+        || contains_pii(keywords)
+        || contains_banned_owner_label(topic_key)
+        || contains_banned_owner_label(content)
+        || contains_banned_owner_label(keywords)
+        || is_memory_meta_chatter(topic_key)
+        || is_memory_meta_chatter(content)
+        || is_memory_meta_chatter(keywords)
+}
+
+/// 将本批已落盘的新/更新档案原地同步进 `profiles`，防止同批两位新群友互相串写外号或昵称。
+pub(super) fn record_accepted_profile_in_place(
+    profiles: &mut Vec<MemoryProfileRecord>,
+    scope: &str,
+    uid: &str,
+    display_name: &str,
+    aliases: &str,
+    summary: &str,
+    now_ts: i64,
+) {
+    if let Some(existing) = profiles.iter_mut().find(|p| p.user_id == uid) {
+        if !display_name.trim().is_empty() {
+            existing.display_name = display_name.trim().to_string();
+        }
+        existing.aliases = aliases.to_string();
+        if !summary.trim().is_empty() {
+            existing.summary = summary.to_string();
+        }
+        existing.updated_ts = now_ts;
+    } else {
+        profiles.push(MemoryProfileRecord {
+            scope: scope.to_string(),
+            user_id: uid.to_string(),
+            display_name: display_name.trim().to_string(),
+            aliases: aliases.to_string(),
+            summary: summary.to_string(),
+            updated_ts: now_ts,
+        });
+    }
+}
+
+/// 拦截误标成 `称呼:<词>` 的脏笔记（如同行 AI 戏称单建词条、反问句/流行语/非人物主题）。
+pub(super) fn is_invalid_alias_note(
+    topic_key: &str,
+    content: &str,
+    peer_bot_names: &[String],
+) -> bool {
+    let Some(term) = topic_key
+        .trim()
+        .strip_prefix("称呼:")
+        .or_else(|| topic_key.trim().strip_prefix("称呼："))
+        .map(str::trim)
+    else {
+        return false;
+    };
+    if term.is_empty()
+        || term.chars().count() > 8
+        || term
+            .chars()
+            .any(|c| matches!(c, '?' | '？' | '!' | '！' | ',' | '，' | '。' | ' '))
+    {
+        return true;
+    }
+    let term_lower = term.to_ascii_lowercase();
+    if GENERIC_NON_ALIAS_TERMS.iter().any(|g| *g == term_lower)
+        || PEER_BOT_RESERVED_ALIASES.iter().any(|p| *p == term_lower)
+        || peer_bot_names
+            .iter()
+            .any(|n| n.trim().eq_ignore_ascii_case(term))
+    {
+        return true;
+    }
+    let lower_content = content.to_ascii_lowercase();
+    let content_mentions_peer_bot = (PEER_BOT_RESERVED_ALIASES
+        .iter()
+        .any(|p| lower_content.contains(p))
+        || peer_bot_names
+            .iter()
+            .any(|n| !n.trim().is_empty() && lower_content.contains(&n.trim().to_ascii_lowercase())))
+        && ["ai", "机器人", "模型", "bot", "同行"]
+            .iter()
+            .any(|k| lower_content.contains(k));
+    if content_mentions_peer_bot {
+        return true;
+    }
+    let non_person_topic = ["网络流行语", "反问句", "口头禅", "感叹词", "游戏机制", "表情包"]
+        .iter()
+        .any(|k| content.contains(k))
+        && !["群友", "外号", "昵称", "qq", "本人", "代指", "指代"]
+            .iter()
+            .any(|k| lower_content.contains(k));
+    non_person_topic
+}
 
 /// 清洗蒸馏模型偶发带入 `topic_key` 的目录元数据标签（如 `(imp=4)`、`（imp=5）`、`[重要度4]`、`topic_key="..."`），
 /// 防止同一话题裂变成重复脏键占满 Layer 1a 坑位。
@@ -108,6 +224,45 @@ pub(super) fn is_peer_bot_focused_text(
         .filter(|n| !n.is_empty())
         .any(|n| lower.contains(&n))
         || EXTRA_PEER_BOT_TOKENS.iter().any(|k| lower.contains(k))
+        || contains_standalone_ascii_g(&lower)
+}
+
+fn contains_standalone_ascii_g(lower: &str) -> bool {
+    let chars: Vec<char> = lower.chars().collect();
+    for (idx, &ch) in chars.iter().enumerate() {
+        if ch != 'g' {
+            continue;
+        }
+        let prev = idx.checked_sub(1).and_then(|i| chars.get(i).copied());
+        let next = chars.get(idx + 1).copied();
+        if prev.is_some_and(|c| c.is_ascii_alphanumeric())
+            || next.is_some_and(|c| c.is_ascii_alphanumeric())
+        {
+            continue;
+        }
+        if next.is_some_and(|c| {
+            matches!(
+                c,
+                '胖' | '了' | '盘' | '点' | '位' | '卡' | '挡' | '档' | '线' | '杯' | '力' | '值'
+                    | '声' | '级'
+            )
+        }) {
+            continue;
+        }
+        let has_peer_cue = prev.is_some_and(|c| {
+            matches!(
+                c,
+                '的' | '问' | '叫' | '找' | '让' | '把' | '给' | '跟' | '和' | '对' | '向' | '小'
+                    | '老' | '阿' | '那' | '这' | '个' | '下' | '着' | '被' | '夸' | '骂' | '怼'
+                    | '踢' | '喊' | '拉' | '看' | '逗' | ' '
+            )
+        }) || (prev.is_none() && next.is_none())
+            || (prev.is_none() && next == Some(' '));
+        if has_peer_cue {
+            return true;
+        }
+    }
+    false
 }
 
 /// 防止蒸馏模型在多人混聊时把 B 群友已有的专属外号或同行/自身 Bot 别名串写进 A 群友的 `aliases`。
@@ -116,14 +271,24 @@ pub(super) fn is_peer_bot_focused_text(
 pub(super) fn strip_conflicting_aliases(
     raw_aliases: &str,
     target_uid: &str,
+    own_display_name: &str,
     existing_profiles: &[MemoryProfileRecord],
     bot_aliases: &[String],
     peer_bot_names: &[String],
 ) -> String {
+    let mut own_names: HashSet<String> = HashSet::new();
+    let own_dn = own_display_name.trim().to_ascii_lowercase();
+    if !own_dn.is_empty() {
+        own_names.insert(own_dn);
+    }
     let mut others_aliases: Vec<String> = Vec::new();
     let mut others_display_names: HashSet<String> = HashSet::new();
     for p in existing_profiles {
         if p.user_id == target_uid {
+            let dn = p.display_name.trim().to_ascii_lowercase();
+            if !dn.is_empty() {
+                own_names.insert(dn);
+            }
             continue;
         }
         let dn = p.display_name.trim().to_ascii_lowercase();
@@ -149,8 +314,12 @@ pub(super) fn strip_conflicting_aliases(
     let mut kept: Vec<String> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
     for tok in split_alias_tokens(raw_aliases) {
+        if tok.chars().count() > MAX_ALIAS_CHARS {
+            continue;
+        }
         let lower = tok.to_ascii_lowercase();
-        let conflicts = GENERIC_NON_ALIAS_TERMS.iter().any(|g| *g == lower)
+        let conflicts = own_names.contains(&lower)
+            || GENERIC_NON_ALIAS_TERMS.iter().any(|g| *g == lower)
             || others_display_names.contains(&lower)
             || others_aliases
                 .iter()
@@ -159,15 +328,19 @@ pub(super) fn strip_conflicting_aliases(
             continue;
         }
         kept.push(tok.to_string());
+        if kept.len() >= MAX_ALIASES_PER_USER {
+            break;
+        }
     }
     kept.join("、")
 }
 
-/// 合并历史旧外号与本次新外号后统一过护栏清洗，确保旧版本残留的同行 Bot 脏外号或泛称在更新时被彻底清除。
+/// 合并历史旧外号与本次新外号后统一过护栏清洗，确保旧版本残留的同行 Bot 脏外号、泛称、长句或与群昵称重复词在更新时被彻底清除。
 pub(super) fn sanitize_combined_aliases(
     old_aliases: &str,
     new_aliases: &str,
     target_uid: &str,
+    own_display_name: &str,
     existing_profiles: &[MemoryProfileRecord],
     bot_aliases: &[String],
     peer_bot_names: &[String],
@@ -181,6 +354,7 @@ pub(super) fn sanitize_combined_aliases(
     strip_conflicting_aliases(
         &combined,
         target_uid,
+        own_display_name,
         existing_profiles,
         bot_aliases,
         peer_bot_names,
@@ -267,7 +441,10 @@ pub(super) fn scrub_cross_user_alias_claims_in_summary(
         let lower = clause.to_ascii_lowercase();
         let is_claim = ALIAS_CLAIM_TRIGGERS.iter().any(|k| clause.contains(k));
         let hits_other = is_claim && forbidden_tokens.iter().any(|tok| lower.contains(tok));
-        if !hits_other {
+        let is_transient = TRANSIENT_SUMMARY_PHRASES.iter().any(|k| clause.contains(k));
+        let is_peer_interaction =
+            is_peer_bot_interaction_clause(&lower, bot_aliases, peer_bot_names);
+        if !hits_other && !is_transient && !is_peer_interaction {
             kept_clauses.push(clause);
         }
     }
@@ -278,6 +455,25 @@ pub(super) fn scrub_cross_user_alias_claims_in_summary(
         (false, None) => clean_head,
         (true, None) => String::new(),
     }
+}
+
+fn is_peer_bot_interaction_clause(
+    lower: &str,
+    bot_aliases: &[String],
+    peer_bot_names: &[String],
+) -> bool {
+    let mentions_self = SELF_BOT_RESERVED_ALIASES.iter().any(|k| lower.contains(k))
+        || bot_aliases
+            .iter()
+            .any(|a| !a.trim().is_empty() && lower.contains(&a.trim().to_ascii_lowercase()));
+    if mentions_self {
+        return false;
+    }
+    let mentions_peer = PEER_BOT_RESERVED_ALIASES.iter().any(|k| lower.contains(k))
+        || peer_bot_names
+            .iter()
+            .any(|n| !n.trim().is_empty() && lower.contains(&n.trim().to_ascii_lowercase()));
+    mentions_peer && PEER_BOT_INTERACTION_VERBS.iter().any(|v| lower.contains(v))
 }
 
 /// 检测蒸馏模型是否把其他群友的档案简介整段套模板串写到了当前群友头上：
@@ -346,61 +542,6 @@ fn char_bigrams(norm: &str) -> HashSet<(char, char)> {
     chars.windows(2).map(|w| (w[0], w[1])).collect()
 }
 
-const EPISODE_STOPWORD_KEYWORDS: &[&str] = &[
-    "聊天", "闲聊", "调侃", "吐槽", "群友", "图片", "疑惑", "玩梗", "讨论", "互动", "表情包",
-];
-
-/// 规范化阶段胶囊摘要：去除 `{bot_name}(我)` 这种第一人称括号混写，统一称呼 `{bot_name}`。
-pub(super) fn sanitize_episode_summary(summary: &str, bot_name: &str) -> String {
-    let trimmed = summary.trim();
-    if trimmed.is_empty() || bot_name.trim().is_empty() {
-        return trimmed.to_string();
-    }
-    trimmed
-        .replace(&format!("{bot_name}(我)"), bot_name)
-        .replace(&format!("{bot_name}（我）"), bot_name)
-}
-
-/// 去重并净化阶段胶囊关键词：去重、剔除机器人自身昵称/别名；当剩余有效实体词 >= 3 个时顺手滤掉过泛水词。
-pub(super) fn sanitize_episode_keywords(
-    raw: &str,
-    bot_name: &str,
-    bot_aliases: &[String],
-) -> String {
-    let mut banned: HashSet<String> = SELF_BOT_RESERVED_ALIASES
-        .iter()
-        .map(|s| s.to_ascii_lowercase())
-        .collect();
-    if !bot_name.trim().is_empty() {
-        banned.insert(bot_name.trim().to_ascii_lowercase());
-    }
-    for a in bot_aliases {
-        let low = a.trim().to_ascii_lowercase();
-        if !low.is_empty() {
-            banned.insert(low);
-        }
-    }
-    let mut deduped: Vec<String> = Vec::new();
-    let mut seen: HashSet<String> = HashSet::new();
-    for tok in split_alias_tokens(raw) {
-        let low = tok.to_ascii_lowercase();
-        if banned.contains(&low) || !seen.insert(low) {
-            continue;
-        }
-        deduped.push(tok.to_string());
-    }
-    let substantive: Vec<String> = deduped
-        .iter()
-        .filter(|t| !EPISODE_STOPWORD_KEYWORDS.contains(&t.as_str()))
-        .cloned()
-        .collect();
-    if substantive.len() >= 3 {
-        substantive.join(",")
-    } else {
-        deduped.join(",")
-    }
-}
-
 fn alias_conflicts_with_other(cand_lower: &str, other_lower: &str) -> bool {
     if cand_lower == other_lower {
         return true;
@@ -417,7 +558,7 @@ fn alias_conflicts_with_other(cand_lower: &str, other_lower: &str) -> bool {
     shorter.chars().count() >= min_chars
 }
 
-fn split_alias_tokens(raw: &str) -> impl Iterator<Item = &str> {
+pub(super) fn split_alias_tokens(raw: &str) -> impl Iterator<Item = &str> {
     raw.split(['、', ',', '，', '/', '|', '；', ';'])
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -486,6 +627,7 @@ mod tests {
             strip_conflicting_aliases(
                 "阿强、老周、周哥、陈先生、PeerBot、好姐妹",
                 "200003",
+                "阿强本尊",
                 &existing,
                 &bot_aliases,
                 &peer_names
@@ -493,7 +635,7 @@ mod tests {
             "阿强"
         );
         assert_eq!(
-            strip_conflicting_aliases("老周、周总", "200001", &existing, &bot_aliases, &peer_names),
+            strip_conflicting_aliases("老周、周总", "200001", "小周", &existing, &bot_aliases, &peer_names),
             "老周、周总"
         );
     }
@@ -525,6 +667,7 @@ mod tests {
                 "明明、PeerBot、grok",
                 "好姐妹、明明",
                 "20002",
+                "阿明",
                 &existing,
                 &bot_aliases,
                 &peer_names
@@ -541,11 +684,19 @@ mod tests {
             &[]
         ));
         assert_eq!(
-            sanitize_episode_summary("小星(我)吐槽这波操作，小星（我）建议重来", "小星"),
+            super::super::episode_worker::sanitize_episode_summary(
+                "小星(我)吐槽这波操作，小星（我）建议重来",
+                "小星"
+            ),
             "小星吐槽这波操作，小星建议重来"
         );
         assert_eq!(
-            sanitize_episode_keywords("补货, 周边, 聊天, 补货, 小星, 集章, 调侃, 价格", "小星", &bot_aliases),
+            super::super::episode_worker::sanitize_episode_keywords(
+                "补货, 周边, 聊天, 补货, 小星, 集章, 调侃, 价格",
+                "小星",
+                &bot_aliases,
+                &peer_names
+            ),
             "补货,周边,集章,价格"
         );
         let scrubbed_sum = scrub_cross_user_alias_claims_in_summary(
@@ -563,5 +714,60 @@ mod tests {
                 && scrubbed_sum.contains("相处印象：务实爱玩梗的熟人"),
             "got: {scrubbed_sum}"
         );
+    }
+
+    #[test]
+    fn v4108_guardrails_strip_transient_peer_interaction_alias_cap_episode_noise_and_alias_notes() {
+        let bot_aliases = vec!["小星".into(), "星澜".into()];
+        let peer_names = vec!["grok".into(), "PeerBot".into()];
+        let existing: Vec<MemoryProfileRecord> = Vec::new();
+
+        let clean = scrub_cross_user_alias_claims_in_summary(
+            "硬核策略游戏玩家；本次聊天中吐槽抽卡歪了；今天刚刚修好电脑；常向grok请教代码问题；平时爱喝冰美式；相处印象：热心靠谱的熟人",
+            "20099",
+            "小陈",
+            &existing,
+            &bot_aliases,
+            &peer_names,
+        );
+        assert!(
+            clean.contains("硬核策略游戏玩家")
+                && clean.contains("平时爱喝冰美式")
+                && clean.contains("相处印象：热心靠谱的熟人")
+                && !clean.contains("本次聊天")
+                && !clean.contains("今天刚刚")
+                && !clean.contains("grok"),
+            "got: {clean}"
+        );
+
+        let safe_aliases = strip_conflicting_aliases(
+            "阿亮、亮哥、亮子、老亮、小亮、大亮、亮总、亮神、这是一段超过六字的长句子称号",
+            "20099",
+            "阿亮",
+            &existing,
+            &bot_aliases,
+            &peer_names,
+        );
+        assert_eq!(safe_aliases, "亮哥、亮子、老亮、小亮、大亮、亮总");
+
+        let ep_kw = super::super::episode_worker::sanitize_episode_keywords(
+            "grok,PeerBot,token消耗,缓存命中率,prompt,碳消耗,词1,词2,词3,词4,词5,词6,词7,词8,词9,词10",
+            "小星",
+            &bot_aliases,
+            &peer_names,
+        );
+        assert_eq!(ep_kw, "词1,词2,词3,词4,词5,词6,词7,词8");
+
+        assert!(is_invalid_alias_note("称呼:grok", "指代同行 AI", &peer_names));
+        assert!(is_invalid_alias_note("称呼:谁说我不懂？", "群友随口反问句", &peer_names));
+        assert!(is_invalid_alias_note("称呼:电子榨菜", "网络流行语，指下饭视频", &peer_names));
+        assert!(!is_invalid_alias_note("称呼:老陈", "群友阿陈的常用外号", &peer_names));
+
+        assert!(is_peer_bot_focused_text("小心眼的g又记仇了", &bot_aliases, &peer_names));
+        assert!(is_peer_bot_focused_text("让g来评评理", &bot_aliases, &peer_names));
+        assert!(!is_peer_bot_focused_text("5g信号今天怎么这么差", &bot_aliases, &peer_names));
+        assert!(!is_peer_bot_focused_text("g胖夏促又打折了", &bot_aliases, &peer_names));
+        assert!(!is_peer_bot_focused_text("这把彻底g了", &bot_aliases, &peer_names));
+        assert!(!is_peer_bot_focused_text("我的g盘空间快满了", &bot_aliases, &peer_names));
     }
 }

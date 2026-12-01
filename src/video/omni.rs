@@ -345,6 +345,19 @@ impl VideoRelayClient {
             }
         }
 
+        let _permit = self
+            .download_sem
+            .acquire()
+            .await
+            .map_err(|_| "音画并发信号量已关闭".to_string())?;
+        if allow_global_cache {
+            if let Some(ck) = cache_key.as_deref() {
+                if let Some(hit) = lookup_video_cache(store, ck, now_ts) {
+                    return Ok(build_cached_output(media_id, hit.summary, t0));
+                }
+            }
+        }
+
         let mut quota_guard = reserve_quota_fail_closed(store, self.daily_limit, now_ts)?;
         if quota_guard.is_none() {
             return Err("今日音画分析额度已用完，暂时无法听取新的语音原声".to_string());

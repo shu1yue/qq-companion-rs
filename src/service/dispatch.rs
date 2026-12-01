@@ -19,7 +19,7 @@ pub(super) enum DispatchOutcome {
     Sent,
     SentInterruptedBySleep,
     AbortedPreSendSleep,
-    WsFailed,
+    WsFailed { sent_count: u64 },
 }
 
 impl BridgeService {
@@ -50,6 +50,7 @@ impl BridgeService {
         msg: &NormalizedMessage,
         trigger: Option<TriggerKind>,
         allow_open_followup: bool,
+        in_existing_followup: bool,
         segments: &[String],
         voice_plan: Option<VoiceDispatchPlan>,
         day_ts: i64,
@@ -143,6 +144,7 @@ impl BridgeService {
                                     self.cfg.group_burst_cooldown_seconds,
                                     trig,
                                     false,
+                                    in_existing_followup,
                                 );
                             }
                         }
@@ -157,7 +159,7 @@ impl BridgeService {
                             "ws_send_failed",
                             now_ts,
                         );
-                        return DispatchOutcome::WsFailed;
+                        return DispatchOutcome::WsFailed { sent_count };
                     }
                 }
             }
@@ -174,6 +176,7 @@ impl BridgeService {
                 self.cfg.group_burst_cooldown_seconds,
                 trig,
                 allow_open_followup && !interrupted_by_sleep,
+                in_existing_followup,
             );
         }
 

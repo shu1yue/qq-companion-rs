@@ -364,7 +364,10 @@ impl BridgeService {
             resolved_at_others: resolved_at_others.to_vec(),
             merged_images: images.to_vec(),
             has_voice_record: has_voice,
-            voice_msg_ids: if has_voice && !msg_id.is_empty() {
+            voice_msg_ids: if has_voice
+                && !msg_id.is_empty()
+                && !msg.text.starts_with("（语音消息）：")
+            {
                 vec![msg_id.clone()]
             } else {
                 Vec::new()
@@ -470,6 +473,7 @@ impl BridgeService {
             if has_voice {
                 batch.has_voice_record = true;
                 if !msg_id.is_empty()
+                    && !msg.text.starts_with("（语音消息）：")
                     && batch.voice_msg_ids.len() < MAX_VOICE_MSG_IDS
                     && !batch.voice_msg_ids.iter().any(|x| x == &msg_id)
                 {

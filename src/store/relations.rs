@@ -101,7 +101,11 @@ pub fn decay_axis(value: f64, baseline: f64, last_ts: i64, now_ts: i64) -> f64 {
     decayed.clamp(-1.0, 1.0)
 }
 
-pub fn normalize_relation_node(raw: &str, bot_qq: &str) -> Option<String> {
+pub fn normalize_relation_node(
+    raw: &str,
+    bot_qq: &str,
+    bot_aliases: &[String],
+) -> Option<String> {
     let t = raw.trim().trim_start_matches("QQ:").trim();
     if t.is_empty() {
         return None;
@@ -111,6 +115,9 @@ pub fn normalize_relation_node(raw: &str, bot_qq: &str) -> Option<String> {
         lower.as_str(),
         "bot" | "self" | "assistant" | "机器人" | "我自己" | "助手" | "小星" | "星澜"
     ) || (!bot_qq.is_empty() && t == bot_qq)
+        || bot_aliases
+            .iter()
+            .any(|a| !a.trim().is_empty() && a.trim().eq_ignore_ascii_case(t))
     {
         return Some(BOT_RELATION_NODE.to_string());
     }

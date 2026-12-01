@@ -155,7 +155,7 @@ impl VcpClient {
 }}\n\
 规则：\n\
 1. 若没有值得长期记住的新事实，直接返回 {{\"profiles\":[],\"notes\":[],\"relations\":[]}}；\n\
-2. 人物档案中 `aliases` 只填群友明确互称的本人外号（如 阿明、老林），必须严格核对 `(QQ:纯数字)` 本人自称或他人明确点名，**严禁把甲的外号/经历/简介模板串写复制到乙的档案里，也严禁在 `summary` 正文里替乙认领甲的外号，严禁把群内同行 AI 的外号或泛称（如 好姐妹、群友）写进人类群友的 `aliases`**；**`summary` 只沉淀跨天稳定的长期底色（性格、常玩游戏、常用设备、作息、职业/偏好等），严禁写“本次聊天中/今天刚刚”这类一次性流水账（近期动态已由阶段胶囊承载）**；若群友只是复制粘贴了其他 AI 的记忆日志/截图文本，严禁把日志里的动作安到粘贴者本人头上；若本批聊天明确纠正了旧档案或旧笔记里的错误/过时事实，必须同步删改对应 `profile` 与旧 `topic_key` 的 `note`；明显夸张玩梗数字须注明“玩梗自嘲”而非当真；\n\
+2. 人物档案中 `aliases` 只填群友明确互称的本人外号（如 阿明、老林），必须严格核对 `(QQ:纯数字)` 本人自称或他人明确点名，**严禁把甲的外号/经历/简介模板串写复制到乙的档案里，也严禁在 `summary` 正文里替乙认领甲的外号，严禁把群内同行 AI 的外号或泛称（如 好姐妹、群友）写进人类群友的 `aliases`**；**`summary` 只沉淀跨天稳定的长期底色（性格、常玩游戏、常用设备、作息、职业/偏好等），严禁写“本次聊天中/今天刚刚”这类一次性流水账，严禁写与同行 AI 的请教/互怼互动，严格区分计划/未来日程与已发生事实（例如“计划下周飞抵”绝不得写成“已飞抵/已完成”）**；若群友只是复制粘贴了其他 AI 的记忆日志/截图文本，严禁把日志里的动作安到粘贴者本人头上；若本批聊天明确纠正了旧档案或旧笔记里的错误/过时事实，必须同步删改对应 `profile` 与旧 `topic_key` 的 `note`；明显夸张玩梗数字须注明“玩梗自嘲”而非当真；\n\
 3. **重点沉淀群内黑话与科普过的暗梗**：若聊天中反复出现特定群梗/谐音称呼或有群友专门科普解释了某个暗梗，务必提炼进 `notes`（`topic_key` 用 `群梗:<词>` / `黑话:<词>` / `称呼:<词>`，或在已有目录中严格复用原 `topic_key`，`keywords` 写齐原词与常见谐音变体）。**严格分类与核实**：`称呼:<词>` 仅限明确指向某位具体群友的稳定外号（严禁把反问句、通用网络流行语标成 `称呼:`）；**严禁对不确定的梗或作品名脑补原作出处、角色名或乱配英文副标题，不确定出处时只描述群内实际用法**；**同行 AI 的零散戏称统一合并进对应汇总词条，不要每出现一个新戏称就另建单条笔记，也不要把同行 AI 随口科普的一次性知识点写成长期笔记**；严禁漏拼/错拼人名缩写，严禁把转发/路人事迹与群友亲属混为一体，严禁标题键与正文人物错位；未经核实的群聊八卦吐槽不得冠以 `科普:`；\n\
 4. `importance` 为 1~5 整数（5=核心高频群梗或用户明确托付记住的事，4=重要长期背景或刚被科普的群黑话/称呼映射，3=一般长期记忆）；若已有目录中存在同一话题 `topic_key`，严格复用不新建重复词条；\n\
 5. 严禁记录机器人自己的台词设定、临时自封外号；\n\
@@ -182,12 +182,14 @@ impl VcpClient {
         );
 
         let endpoint = format!("{}/chat/completions", base_url.trim_end_matches('/'));
+        let req_msgs = [
+            ChatMessage::text("system", sys),
+            ChatMessage::text("user", user_prompt),
+        ];
+        let req_user = format!("{scope}_mem_distill");
         let payload = ChatCompletionRequest {
-            model: distill_model,
-            messages: vec![
-                ChatMessage::text("system", sys),
-                ChatMessage::text("user", user_prompt),
-            ],
+            model: &distill_model,
+            messages: &req_msgs,
             tools: None,
             tool_choice: None,
             stream: false,
@@ -195,7 +197,7 @@ impl VcpClient {
             thinking_budget: None,
             enable_search: None,
             search_options: None,
-            user: format!("{scope}_mem_distill"),
+            user: &req_user,
         };
 
         let parsed = self
@@ -236,19 +238,21 @@ impl VcpClient {
 规则：\n\
 1. 若本段全是纯刷表情包、无实质内容的复读水楼，则 `episode` 填 `null`；\n\
 2. **严格身份铁律**：聊天记录里只有明确标着 `{bot_name}(我)` 的发言才是「{bot_name}」自己！群内其他 AI（如 Grok、Gemini、Claude、ChatGPT）或昵称带模型名的群友的发言，**绝对禁止**写成「{bot_name}(grok)」之类括号归并形式，或把别人说的话安到「{bot_name}」头上；\n\
-3. `episode.summary` 必须忠实于原聊天，严禁脑补未出现过的事实；\n\
+3. `episode.summary` 必须忠实于原聊天，严禁脑补未出现过的事实；**当本段并存多部作品或多段话题时，必须按时间戳与发言对象逐一对应，严禁把前一段对某作品/人物的评价嫁接到后一段作品上**；\n\
 4. 严禁记录邮箱/手机号等隐私，严禁出现“号主”字眼，严禁记录底层系统运维/API账单/缓存调参等开发杂音。"
         );
 
         let user_prompt = format!("【刚滑出热窗的聊天片段】\n{transcript}");
 
         let endpoint = format!("{}/chat/completions", base_url.trim_end_matches('/'));
+        let req_msgs = [
+            ChatMessage::text("system", sys),
+            ChatMessage::text("user", user_prompt),
+        ];
+        let req_user = format!("{scope}_episode_fold");
         let payload = ChatCompletionRequest {
-            model: distill_model,
-            messages: vec![
-                ChatMessage::text("system", sys),
-                ChatMessage::text("user", user_prompt),
-            ],
+            model: &distill_model,
+            messages: &req_msgs,
             tools: None,
             tool_choice: None,
             stream: false,
@@ -256,7 +260,7 @@ impl VcpClient {
             thinking_budget: None,
             enable_search: None,
             search_options: None,
-            user: format!("{scope}_episode_fold"),
+            user: &req_user,
         };
 
         let parsed = self
@@ -322,12 +326,14 @@ impl VcpClient {
             }
         );
         let endpoint = format!("{}/chat/completions", base_url.trim_end_matches('/'));
+        let req_msgs = [
+            ChatMessage::text("system", sys),
+            ChatMessage::text("user", user_prompt),
+        ];
+        let req_user = format!("{scope}_deep_redistill");
         let payload = ChatCompletionRequest {
-            model: flagship_model.to_string(),
-            messages: vec![
-                ChatMessage::text("system", sys),
-                ChatMessage::text("user", user_prompt),
-            ],
+            model: flagship_model,
+            messages: &req_msgs,
             tools: None,
             tool_choice: None,
             stream: false,
@@ -335,7 +341,7 @@ impl VcpClient {
             thinking_budget: if is_ds { Some(1500) } else { None },
             enable_search: None,
             search_options: None,
-            user: format!("{scope}_deep_redistill"),
+            user: &req_user,
         };
         let parsed = self
             .post_chat_completion(&endpoint, api_key, &payload, Some(Duration::from_secs(120)), 160)

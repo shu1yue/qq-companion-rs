@@ -41,7 +41,7 @@ impl BridgeService {
         batch: &DispatchedBatch,
         effective_text: &mut String,
         reserve_ts: i64,
-    ) -> Option<(Vec<ResolvedImage>, Vec<String>)> {
+    ) -> Option<(Vec<ResolvedImage>, Vec<String>, bool)> {
         let mut target_image_atts: Vec<MediaAttachment> = Vec::new();
         let mut consumed_msg_ids: Vec<String> = Vec::new();
         let jev_handles_recent_image = self.jev.is_some()
@@ -177,7 +177,7 @@ impl BridgeService {
         } else {
             consumed_msg_ids
         };
-        Some((resolved_images, to_consume))
+        Some((resolved_images, to_consume, has_direct_or_quoted_img))
     }
 
     async fn download_image_attachments(&self, atts: &[MediaAttachment]) -> Vec<ResolvedImage> {
@@ -346,15 +346,9 @@ impl BridgeService {
         resolved_images: &[ResolvedImage],
         now_ts: i64,
     ) -> Option<Option<SemanticRouteHint>> {
-        let is_target_dashscope = match msg.scene {
-            Scene::Private => {
-                is_dashscope_backend(&self.cfg.vcp_private_base_url, &self.cfg.vcp_private_agent)
-            }
-            Scene::Group => {
-                is_dashscope_backend(&self.cfg.vcp_group_base_url, &self.cfg.vcp_group_agent)
-            }
-        };
-        if !(is_target_dashscope
+        let is_target_dashscope = self.is_target_dashscope_for(msg.scene);
+        let has_google_mm = self.jev.as_ref().is_some_and(|j| j.supports_multimodal());
+        if !((is_target_dashscope || has_google_mm)
             && msg.scene == Scene::Group
             && trigger == TriggerKind::GroupRandom
             && !resolved_images.is_empty())
@@ -362,24 +356,16 @@ impl BridgeService {
             return Some(None);
         }
         if effective_text.trim().is_empty()
-            && resolved_images
-                .iter()
-                .filter(|img| !img.is_sticker)
-                .all(|img| img.mime == "image/gif")
+            && resolved_images.iter().filter(|img| !img.is_sticker).all(|img| img.mime == "image/gif")
         {
-            info!(
-                msg_id = %msg.platform_message_id,
-                "未 @ 的纯 GIF 动图按动态表情包静默拦截，不再降级给视觉 Flash 主动晒图"
-            );
-            let _ = self.store.update_state(
-                &msg.dedup_key,
-                "no_reply",
-                Some("group_random_gif_sticker_skip"),
-                self.now_ts(),
-            );
+            info!(msg_id = %msg.platform_message_id, "未 @ 的纯 GIF 动图按动态表情包静默拦截，不再降级给视觉 Flash 主动晒图");
+            let _ = self.store.update_state(&msg.dedup_key, "no_reply", Some("group_random_gif_sticker_skip"), self.now_ts());
             return None;
         }
         let Some(jev_client) = self.jev.as_ref().filter(|j| j.supports_multimodal()) else {
+            if is_target_dashscope && !self.cfg.vcp_vision_agent.trim().is_empty() {
+                return self.run_flash_photo_gate_pre_quota(msg, batch, resolved_images).await;
+            }
             return Some(None);
         };
         let (short_ctx, bot_mem) = match msg.group_id.as_deref() {
@@ -464,15 +450,18 @@ impl BridgeService {
                 });
                 // 仅 >2.4MB 的真实静态原图平滑降级给视觉 Flash 复审；纯 GIF 动图绝不绕过表情包门禁；
                 // 若是文本读空气已放行但附带/引用了表情包或 GIF，则继续文本回复。
-                if !has_google_supported
+                if is_target_dashscope
+                    && !has_google_supported
                     && has_oversized_static_photo
                     && !self.cfg.vcp_vision_agent.trim().is_empty()
                 {
                     info!(
                         msg_id = %msg.platform_message_id,
-                        "静态原图超 2.4MB，Google 晒图门禁平滑降级给视觉 Flash 初筛"
+                        "静态原图超 2.4MB，Google 晒图门禁平滑降级给视觉 Flash 前置初筛"
                     );
-                    return Some(None);
+                    return self
+                        .run_flash_photo_gate_pre_quota(msg, batch, resolved_images)
+                        .await;
                 }
                 if !has_oversized_static_photo && !effective_text.trim().is_empty() {
                     return Some(None);

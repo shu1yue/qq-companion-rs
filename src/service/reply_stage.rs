@@ -375,6 +375,7 @@ impl BridgeService {
                 msg,
                 Some(trigger),
                 allow_open_followup,
+                batch.followup_was_active,
                 &segments,
                 voice_plan,
                 quota_guard.reserve_ts,
@@ -403,76 +404,118 @@ impl BridgeService {
                     Some(quota_guard),
                 );
             }
-            super::dispatch::DispatchOutcome::WsFailed => {}
+            super::dispatch::DispatchOutcome::WsFailed { sent_count } => {
+                if sent_count == 0 {
+                    if let Some(gid) = msg.group_id.as_deref() {
+                        if quota_guard.consumed_stamina {
+                            let _ =
+                                self.store.refund_random_stamina(gid, done_ts, self.sleep_policy());
+                        }
+                    }
+                    let _ = self.store.refund_ws_zero_sent_quota(
+                        msg.scene,
+                        trigger,
+                        msg.target_id(),
+                        &msg.sender_id,
+                        quota_guard,
+                    );
+                }
+            }
             super::dispatch::DispatchOutcome::Sent
             | super::dispatch::DispatchOutcome::SentInterruptedBySleep => {
-                let interrupted_by_sleep =
-                    outcome == super::dispatch::DispatchOutcome::SentInterruptedBySleep;
-                if msg.scene == Scene::Private {
-                    let joined = segments.join("\n");
-                    let raw_for_history = if batch.has_voice_record || batch.coalesced_lines.len() > 1 {
-                        effective_text
-                    } else {
-                        msg.text.as_str()
-                    };
-                    let user_turn_summary =
-                        build_buffer_label(raw_for_history, has_resolved_images, false);
-                    let _ = self
-                        .store
-                        .append_private_exchange(&scope, &user_turn_summary, &joined, done_ts);
-                }
-                if batch.is_peer_bot {
-                    if let Some(gid) = msg.group_id.as_deref() {
-                        self.buffer.mark_peer_bot_chime(gid, done_ts);
-                    }
-                }
-                if !interrupted_by_sleep
-                    && trigger == TriggerKind::GroupRandom
-                    && self.cfg.enable_dynamic_sleep
-                {
-                    if let Some(gid) = msg.group_id.as_deref() {
-                        if let Ok(Some(sleep_secs)) =
-                            self.store
-                                .record_sent_random_chime(gid, done_ts, self.sleep_policy())
-                        {
-                            info!(
-                                group_id = gid,
-                                sleep_secs = sleep_secs,
-                                "短时主动插话触发过热/耗尽体力，自动进入动态浅睡回蓝（@ 仍必醒）"
-                            );
-                        }
-                    }
-                }
-                info!(
-                    msg_id = %msg.platform_message_id,
-                    scene = msg.scene.as_str(),
-                    trigger = trigger.as_str(),
-                    model = %vcp_ok.model,
-                    segments = segments.len(),
-                    in_tokens = vcp_ok.usage.input_tokens,
-                    out_tokens = vcp_ok.usage.output_tokens,
-                    cache_hit = vcp_ok.usage.cache_hit_tokens,
-                    cache_miss = vcp_ok.usage.cache_miss_tokens,
-                    cache_write = vcp_ok.usage.cache_write_tokens,
-                    relay_in = vcp_ok.usage.relay_input_tokens,
-                    elapsed_ms = elapsed_ms,
-                    "成功生成并发送 QQ 回复"
+                self.finalize_sent_reply(
+                    msg,
+                    trigger,
+                    batch,
+                    effective_text,
+                    has_resolved_images,
+                    &segments,
+                    &vcp_ok,
+                    outcome == super::dispatch::DispatchOutcome::SentInterruptedBySleep,
+                    elapsed_ms,
+                    done_ts,
                 );
+            }
+        }
+    }
 
-                if self.cfg.enable_long_term_memory {
-                    let explicit_rem = wants_explicit_remember(effective_text);
-                    if msg.scene == Scene::Private {
-                        self.note_private_message_for_memory(
-                            &scope,
-                            &msg.sender_id,
-                            &msg.sender_name,
-                            explicit_rem,
-                        );
-                    } else if explicit_rem {
-                        if let Some(gid) = msg.group_id.clone() {
-                            self.spawn_group_memory_distill(scope, gid, true);
-                        }
-                    }
+    #[allow(clippy::too_many_arguments)]
+    fn finalize_sent_reply(
+        &self,
+        msg: &NormalizedMessage,
+        trigger: TriggerKind,
+        batch: &DispatchedBatch,
+        effective_text: &str,
+        has_resolved_images: bool,
+        segments: &[String],
+        vcp_ok: &VcpResult,
+        interrupted_by_sleep: bool,
+        elapsed_ms: u64,
+        done_ts: i64,
+    ) {
+        let scope = msg.session_key();
+        if msg.scene == Scene::Private {
+            let joined = segments.join("\n");
+            let raw_for_history = if batch.has_voice_record || batch.coalesced_lines.len() > 1 {
+                effective_text
+            } else {
+                msg.text.as_str()
+            };
+            let user_turn_summary =
+                build_buffer_label(raw_for_history, has_resolved_images, false);
+            let _ = self
+                .store
+                .append_private_exchange(&scope, &user_turn_summary, &joined, done_ts);
+        }
+        if batch.is_peer_bot {
+            if let Some(gid) = msg.group_id.as_deref() {
+                self.buffer.mark_peer_bot_chime(gid, done_ts);
+            }
+        }
+        if !interrupted_by_sleep
+            && trigger == TriggerKind::GroupRandom
+            && self.cfg.enable_dynamic_sleep
+        {
+            if let Some(gid) = msg.group_id.as_deref() {
+                if let Ok(Some(sleep_secs)) =
+                    self.store
+                        .record_sent_random_chime(gid, done_ts, self.sleep_policy())
+                {
+                    info!(
+                        group_id = gid,
+                        sleep_secs = sleep_secs,
+                        "短时主动插话触发过热/耗尽体力，自动进入动态浅睡回蓝（@ 仍必醒）"
+                    );
+                }
+            }
+        }
+        info!(
+            msg_id = %msg.platform_message_id,
+            scene = msg.scene.as_str(),
+            trigger = trigger.as_str(),
+            model = %vcp_ok.model,
+            segments = segments.len(),
+            in_tokens = vcp_ok.usage.input_tokens,
+            out_tokens = vcp_ok.usage.output_tokens,
+            cache_hit = vcp_ok.usage.cache_hit_tokens,
+            cache_miss = vcp_ok.usage.cache_miss_tokens,
+            cache_write = vcp_ok.usage.cache_write_tokens,
+            relay_in = vcp_ok.usage.relay_input_tokens,
+            elapsed_ms = elapsed_ms,
+            "成功生成并发送 QQ 回复"
+        );
+        if self.cfg.enable_long_term_memory {
+            let explicit_rem = wants_explicit_remember(effective_text);
+            if msg.scene == Scene::Private {
+                self.note_private_message_for_memory(
+                    &scope,
+                    &msg.sender_id,
+                    &msg.sender_name,
+                    explicit_rem,
+                );
+            } else if explicit_rem {
+                if let Some(gid) = msg.group_id.clone() {
+                    self.spawn_group_memory_distill(scope, gid, true);
                 }
             }
         }

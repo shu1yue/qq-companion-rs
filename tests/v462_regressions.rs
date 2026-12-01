@@ -2958,6 +2958,212 @@ async fn test_v4107_guards_google_400_cooldown_and_deep_distill() {
     assert!(cleaned_notes[0].content.contains("翻旧账"));
 }
 
+/// 21. v1.1.1 全量深度审计回归（覆盖 P0/P1/P2 核心修复）：
+///     1) 冷群隐式点名走 `GroupFollowUp`（`in_existing_followup=false`）开启新保温窗，绝不误触 45s 突发冷却；
+///     2) `advance_memory_distill_state_consumed` 原子扣减 `pending_count`，并发新增消息不被旧快照清零；
+///     3) `replace_memory_note` 在存在近重复旧笔记时仍原子更新且永不丢失；`normalize_relation_node` 支持自定义 `bot_aliases`；
+///     4) CQ 串句中 `@旁人` 与 JSON 数组路径一致原位保留 `@称呼`；
+///     5) 视觉 Flash 晒图初筛前移至配额预占之前：判 `[WORTH_COMMENT: NO]` 零 `group_model_calls`、零体力消耗；
+///     6) 附带图片下载失败时禁止触发 `find_recent_image_candidate` 误捞无关群友历史旧图；
+///     7) WS 首段（0 段发出）发送失败时退还 `random_replies`、体力槽与用户/随机冷却。
+#[tokio::test]
+async fn test_v111_audit_state_cache_quota_media_and_memory_fixes() {
+    use qq_companion_rs::buffer::GroupContextBuffer;
+    use qq_companion_rs::models::{Scene, TriggerKind};
+    use qq_companion_rs::normalizer::{parse_onebot_frame, InboundFrame};
+    use qq_companion_rs::store::{
+        normalize_relation_node, ReserveOutcome, ReserveRequest, SleepPolicy,
+    };
+
+    let t0 = 1_796_100_000i64;
+
+    // 1) 隐式点名（in_existing_followup = false）走 GroupFollowUp 必须开启新保温窗，绝不打进 45s 突发冷却
+    let buf = GroupContextBuffer::new(30, 120, 8, "小星");
+    buf.record_bot_reply(
+        "70001",
+        "20001",
+        &["bot-msg-1".to_string()],
+        t0,
+        45,
+        3,
+        45,
+        TriggerKind::GroupFollowUp,
+        true,
+        false,
+    );
+    assert!(
+        !buf.is_in_burst_cooldown("70001", t0 + 1),
+        "冷群隐式点名开启新对话绝不能立刻打进 45s 全群冷却"
+    );
+    assert!(
+        buf.current_followup_prob("70001", t0 + 5, &[0.6, 0.3, 0.1]).is_some(),
+        "隐式点名回复后必须开启后续追问保温窗"
+    );
+
+    // 2) 并发 pending_count 原子扣减 + 3) replace_memory_note 原子更新不丢失 + normalize_relation_node 自定义别名
+    let tmp = TempDir::new().unwrap();
+    let store = Store::open(tmp.path(), 8).unwrap();
+    let scope = "group_70001";
+    for _ in 0..14 {
+        store.increment_memory_pending(scope).unwrap();
+    }
+    let rem = store
+        .advance_memory_distill_state_consumed(scope, 100, 10, t0)
+        .unwrap();
+    assert_eq!(rem, 4, "并发到来的新消息 pending_count 绝不能被旧快照覆盖归零");
+    assert_eq!(store.get_memory_distill_state(scope).unwrap().pending_count, 4);
+
+    store
+        .upsert_memory_note(
+            scope,
+            "黑话:翻旧账",
+            "群友把前一天聊天记录截图翻出来反复调侃的长描述版本内容",
+            "翻旧账,旧账",
+            4,
+            t0,
+        )
+        .unwrap();
+    store
+        .upsert_memory_note(
+            scope,
+            "群梗:翻旧账(旧版)",
+            "群友把前一天聊天记录截图翻出来反复调侃的另一条近重复旧笔记内容非常长",
+            "翻旧账",
+            3,
+            t0 + 1,
+        )
+        .unwrap();
+    let replaced = store
+        .replace_memory_note(scope, "黑话:翻旧账", "群友截图翻旧账调侃", "翻旧账", 5, t0 + 2)
+        .unwrap();
+    assert!(replaced);
+    let kept = store
+        .list_memory_notes(scope)
+        .unwrap()
+        .into_iter()
+        .find(|n| n.topic_key == "黑话:翻旧账")
+        .expect("replace_memory_note 即使缩短正文且存在近重复键也绝不能丢失记录");
+    assert_eq!(kept.content, "群友截图翻旧账调侃");
+    assert_eq!(kept.importance, 5);
+
+    assert_eq!(
+        normalize_relation_node("星澜", "10001", &["星澜".to_string()]).as_deref(),
+        Some("BOT")
+    );
+
+    // 4) WS 0 段发送失败退还体力与随机次数/冷却
+    let policy = SleepPolicy {
+        stamina_max: 10.0,
+        stamina_refill_secs: 1440,
+        overheat_window_secs: 1800,
+        overheat_chime_threshold: 5,
+        light_sleep_min_secs: 2700,
+        light_sleep_max_secs: 3300,
+    };
+    let ReserveOutcome::Reserved(guard) = store
+        .check_and_reserve_dispatch(ReserveRequest {
+            dedup_key: "group:70001:msg:ws_fail_1",
+            scene: Scene::Group,
+            trigger: TriggerKind::GroupRandom,
+            target_id: "70001",
+            sender_id: "20001",
+            now_ts: t0,
+            user_cooldown_secs: 20,
+            group_random_cooldown_secs: 30,
+            group_random_daily_limit: 20,
+            sleep_policy: Some(policy),
+            private_daily_limit: 40,
+            group_daily_limit: 90,
+            group_random_soft_stop_calls: 76,
+            global_daily_limit: 120,
+        })
+        .unwrap()
+    else {
+        panic!("expected Reserved");
+    };
+    assert!(guard.consumed_stamina);
+    assert!(store.get_cooldown_ts("group_random:70001").unwrap().is_some());
+    store.refund_random_stamina("70001", t0 + 1, policy).unwrap();
+    store
+        .refund_ws_zero_sent_quota(Scene::Group, TriggerKind::GroupRandom, "70001", "20001", &guard)
+        .unwrap();
+    assert!(store.get_cooldown_ts("group_random:70001").unwrap().is_none());
+    assert!(store.get_cooldown_ts("user:group:70001:20001").unwrap().is_none());
+
+    // 5) CQ 串句中 `@旁人` 原位保留
+    let priv_url = spawn_mock_vcp(MockVcpState::new("ok")).await;
+    let grp_vcp = MockVcpState::new("ok");
+    let grp_url = spawn_mock_vcp(grp_vcp.clone()).await;
+    let mut cfg = make_test_config(&tmp, priv_url, grp_url);
+    let cq_raw = json!({
+        "post_type": "message", "message_type": "group", "group_id": 70001,
+        "message_id": "cq_inline_at", "user_id": 20001, "time": t0,
+        "sender": { "card": "阿伟" },
+        "message": "[CQ:at,qq=10001] 你觉得[CQ:at,qq=20002,name=张三]厉害吗"
+    })
+    .to_string();
+    let InboundFrame::Message(parsed_cq) = parse_onebot_frame(&cq_raw, &cfg).unwrap() else {
+        panic!("expected Message");
+    };
+    assert!(parsed_cq.text.contains("@张三"));
+
+    // 6) 视觉 Flash 前置晒图拦截零配额消耗 + 7) 附带图加载失败禁止误捞路人近期旧图
+    let pic_url = spawn_mock_png_server("/bystander.png").await;
+    let jev_url = common::spawn_static_jev_systemone(0.95, 0.90, 0.10, 0.95).await;
+    cfg.vcp_group_agent = "qwen4-max".to_string();
+    cfg.vcp_group_casual_agent = "qwen4-max".to_string();
+    cfg.vcp_vision_agent = "qwen3.7-flash".to_string();
+    cfg.jev_endpoint = jev_url;
+    cfg.jev_api_key = "sk-test-jev".to_string();
+    cfg.enable_image = true;
+    cfg.enable_dynamic_sleep = false;
+    cfg.group_debounce_ms = 50;
+    cfg.user_cooldown_seconds = 0;
+    cfg.random_reply_cooldown_seconds = 0;
+    let tmp_rt = TempDir::new().unwrap();
+    cfg.data_dir = tmp_rt.path().to_path_buf();
+    let rt_store = Store::open(&cfg.data_dir, cfg.timezone_offset_hours).unwrap();
+    let svc = BridgeService::new(cfg.clone(), rt_store.clone())
+        .unwrap()
+        .with_test_hooks(
+            Arc::new(move || t0),
+            Arc::new(|_| Some(0.01)),
+            Duration::from_millis(500),
+        );
+    let addr = spawn_bridge(svc).await;
+    let mut ws = connect_test_ws(addr, &cfg.onebot_token, 9608).await;
+
+    grp_vcp.enqueue_reply("[WORTH_COMMENT: NO]");
+    ws.send_event(json!({
+        "post_type": "message", "message_type": "group", "group_id": 70001,
+        "message_id": "v111_bystander_pic", "user_id": 20002, "time": t0,
+        "sender": { "card": "路人乙" },
+        "message": [{ "type": "image", "data": { "file": "other.png", "url": pic_url, "sub_type": 0 } }]
+    }));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let snap = rt_store.metrics_snapshot(t0).unwrap();
+    assert_eq!(snap.group_model_calls, 0);
+    assert_eq!(snap.global_model_calls, 0);
+    assert_eq!(grp_vcp.call_count(), 1);
+
+    grp_vcp.enqueue_reply("图没刷出来呀，重新发一下看看");
+    ws.send_event(json!({
+        "post_type": "message", "message_type": "group", "group_id": 70001,
+        "message_id": "v111_broken_mention", "user_id": 20001, "time": t0 + 10,
+        "sender": { "card": "阿伟" },
+        "message": [
+            { "type": "at", "data": { "qq": "10001" } },
+            { "type": "image", "data": { "url": "http://127.0.0.1:1/expired.png", "sub_type": 0 } },
+            { "type": "text", "data": { "text": " 帮我看看这张图" } }
+        ]
+    }));
+    let reply = ws.recv_outbound().await;
+    assert_eq!(reply["action"], "send_group_msg");
+    let main_req = grp_vcp.last_request().unwrap();
+    assert!(!main_req.to_string().contains("data:image/png;base64,"));
+    assert!(main_req.to_string().contains("网络加载失败"));
+}
+
 
 
 

@@ -97,6 +97,19 @@ pub(super) async fn execute_inspect_media(
             )
             .await;
         }
+    } else if let Some((clean_id, recovered_msg_id)) =
+        recover_qq_voice_msg_id(ctx.scope, media_id, ctx.store)
+    {
+        return execute_qq_voice_inspect(
+            call_id,
+            &clean_id,
+            &recovered_msg_id,
+            None,
+            args.focus.as_deref(),
+            vr,
+            ctx,
+        )
+        .await;
     }
 
     let effective_ref = if vr.registry().find(ctx.scope, media_id).is_some() {
@@ -292,6 +305,36 @@ fn extract_badge_page_num(badge_slice: &str, bvid: &str) -> Option<u32> {
         return None;
     }
     rest[..end].parse::<u32>().ok().filter(|&p| p > 1)
+}
+
+fn recover_qq_voice_msg_id(
+    scope: &str,
+    media_id: &str,
+    store: Option<&crate::store::Store>,
+) -> Option<(String, String)> {
+    let gid = scope.strip_prefix("group_")?;
+    let st = store?;
+    let clean = media_id
+        .trim()
+        .trim_matches(|c| matches!(c, '[' | ']' | '【' | '】' | ' '))
+        .trim_start_matches("媒体#")
+        .trim_start_matches('#');
+    if clean.is_empty() || !clean.starts_with(['M', 'm']) {
+        return None;
+    }
+    let clean_upper = clean.to_ascii_uppercase();
+    let needle = format!("媒体#{clean_upper}");
+    let rows = st.load_group_recent_messages(gid, 150).ok()?;
+    for row in rows.into_iter().rev() {
+        if let Some(after_tag) = find_exact_media_tag_end(&row.content, &needle) {
+            let tail = &row.content[after_tag..];
+            let badge_slice = tail.find(']').map(|end| &tail[..end]).unwrap_or(tail);
+            if badge_slice.contains("QQ语音") && !row.message_id.trim().is_empty() {
+                return Some((clean_upper, row.message_id));
+            }
+        }
+    }
+    None
 }
 
 fn find_exact_media_tag_end(line: &str, needle_upper: &str) -> Option<usize> {

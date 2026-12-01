@@ -168,6 +168,38 @@ impl Store {
         Ok((true, final_imp))
     }
 
+    /// 供深度重炼原子覆写指定 `topic_key` 的笔记（跳过近重复长度拦截，绝不先删后插导致丢失）。
+    pub fn replace_memory_note(
+        &self,
+        scope: &str,
+        topic_key: &str,
+        content: &str,
+        keywords: &str,
+        importance: i64,
+        now_ts: i64,
+    ) -> Result<bool, StoreError> {
+        let clean_key = topic_key.trim();
+        let clean_content = content.trim();
+        if clean_key.is_empty() || clean_content.is_empty() {
+            return Ok(false);
+        }
+        let clamped_imp = importance.clamp(1, 5);
+        let bounded_content = truncate_chars(clean_content, 260);
+        let clean_kw = merge_csv_tokens("", keywords);
+        let conn = lock_unpoisoned(&self.conn);
+        conn.execute(
+            "INSERT INTO memory_notes (scope, topic_key, content, keywords, importance, created_ts, updated_ts)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)
+             ON CONFLICT(scope, topic_key) DO UPDATE SET
+               content = excluded.content,
+               keywords = excluded.keywords,
+               importance = excluded.importance,
+               updated_ts = excluded.updated_ts",
+            params![scope, clean_key, bounded_content, clean_kw, clamped_imp, now_ts],
+        )?;
+        Ok(true)
+    }
+
     /// 供深度重炼/去重合并清理指定作用域下的冗余或错误笔记键。
     pub fn delete_memory_note(&self, scope: &str, topic_key: &str) -> Result<bool, StoreError> {
         let clean_key = topic_key.trim();
@@ -366,36 +398,33 @@ impl Store {
         Ok(state)
     }
 
-    /// 原子推进水位线 `last_msg_id` 并按实际处理量扣减/清零 `pending_count`（若还有剩余未读消息则保留残余，不静默丢失！）
-    pub fn advance_memory_distill_state_remaining(
+    /// 原子推进水位线 `last_msg_id` 并按实际已处理条数原地扣减 `pending_count`，
+    /// 返回扣减后的真实残余计数（防止提炼在途期间新到的消息计数被旧快照覆盖归零）。
+    pub fn advance_memory_distill_state_consumed(
         &self,
         scope: &str,
         new_last_msg_id: i64,
-        remaining_pending: usize,
+        consumed_count: usize,
         now_ts: i64,
-    ) -> Result<(), StoreError> {
+    ) -> Result<usize, StoreError> {
         let mut conn = lock_unpoisoned(&self.conn);
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute(
             "INSERT INTO memory_distill_state (scope, last_msg_id, pending_count, last_distill_ts)
-             VALUES (?1, ?2, ?3, ?4)
+             VALUES (?1, ?2, 0, ?4)
              ON CONFLICT(scope) DO UPDATE SET
                last_msg_id = MAX(memory_distill_state.last_msg_id, excluded.last_msg_id),
-               pending_count = excluded.pending_count,
+               pending_count = MAX(0, memory_distill_state.pending_count - ?3),
                last_distill_ts = excluded.last_distill_ts",
-            params![scope, new_last_msg_id, remaining_pending as i64, now_ts],
+            params![scope, new_last_msg_id, consumed_count as i64, now_ts],
+        )?;
+        let remaining: i64 = tx.query_row(
+            "SELECT pending_count FROM memory_distill_state WHERE scope = ?1",
+            params![scope],
+            |r| r.get(0),
         )?;
         tx.commit()?;
-        Ok(())
-    }
-
-    pub fn advance_memory_distill_state(
-        &self,
-        scope: &str,
-        new_last_msg_id: i64,
-        now_ts: i64,
-    ) -> Result<(), StoreError> {
-        self.advance_memory_distill_state_remaining(scope, new_last_msg_id, 0, now_ts)
+        Ok(remaining.max(0) as usize)
     }
 
     /// 提炼失败时仅推进冷却时间以防每条消息触发重试风暴，不推进 `last_msg_id` 避免丢消息。

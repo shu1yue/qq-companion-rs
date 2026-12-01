@@ -147,20 +147,38 @@ impl VcpClient {
         h.finish()
     }
 
-    pub(super) fn is_1h_pin_warm(&self, scope: &str, layer1a_hash: u64, now_ts: i64) -> bool {
+    fn pin_key(scope: &str, model: &str) -> String {
+        format!("{scope}::{model}")
+    }
+
+    pub(super) fn is_1h_pin_warm(
+        &self,
+        scope: &str,
+        model: &str,
+        layer1a_hash: u64,
+        now_ts: i64,
+    ) -> bool {
+        let key = Self::pin_key(scope, model);
         let map = lock_unpoisoned(&self.explicit_1h_pins);
-        map.get(scope).is_some_and(|&(h, ts)| {
+        map.get(&key).is_some_and(|&(h, ts)| {
             h == layer1a_hash && now_ts.saturating_sub(ts) < EXPLICIT_1H_WARM_WINDOW_SECS
         })
     }
 
-    pub(super) fn record_1h_pin(&self, scope: &str, layer1a_hash: u64, now_ts: i64) {
-        lock_unpoisoned(&self.explicit_1h_pins)
-            .insert(scope.to_string(), (layer1a_hash, now_ts));
+    pub(super) fn record_1h_pin(
+        &self,
+        scope: &str,
+        model: &str,
+        layer1a_hash: u64,
+        now_ts: i64,
+    ) {
+        let key = Self::pin_key(scope, model);
+        lock_unpoisoned(&self.explicit_1h_pins).insert(key, (layer1a_hash, now_ts));
     }
 
-    pub(super) fn invalidate_1h_pin(&self, scope: &str) {
-        lock_unpoisoned(&self.explicit_1h_pins).remove(scope);
+    pub(super) fn invalidate_1h_pin(&self, scope: &str, model: &str) {
+        let key = Self::pin_key(scope, model);
+        lock_unpoisoned(&self.explicit_1h_pins).remove(&key);
     }
 
     pub fn with_store(mut self, store: Store) -> Self {
@@ -211,7 +229,7 @@ impl VcpClient {
         &self,
         endpoint: &str,
         api_key: &str,
-        payload: &ChatCompletionRequest,
+        payload: &ChatCompletionRequest<'_>,
         timeout: Option<Duration>,
         err_summary_chars: usize,
     ) -> Result<ChatCompletionResponse, VcpError> {
@@ -232,5 +250,28 @@ impl VcpClient {
             context: "chat_completion_response",
             preview: truncate_chars(&body, 200),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::VcpClient;
+    use std::collections::HashMap;
+
+    #[test]
+    fn explicit_1h_pins_are_isolated_per_model() {
+        let mut pins: HashMap<String, (u64, i64)> = HashMap::new();
+        let h = VcpClient::hash_text("layer1a_stable");
+        let now = 1_796_100_000;
+        let k_plus = VcpClient::pin_key("group_70001", "qwen3.7-plus");
+        let k_max = VcpClient::pin_key("group_70001", "qwen4-max");
+        assert_ne!(k_plus, k_max);
+        pins.insert(k_plus.clone(), (h, now));
+        pins.remove(&k_max);
+        assert_eq!(
+            pins.get(&k_plus),
+            Some(&(h, now)),
+            "qwen4-max 失效绝不能误抹 qwen3.7-plus 的 1h 温热标记"
+        );
     }
 }

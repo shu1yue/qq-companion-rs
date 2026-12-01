@@ -279,6 +279,64 @@ impl BridgeService {
             wants_recent_image: jev_wants_recent_image,
         }
     }
+
+    /// 视觉 Flash 低成本前置晒图门禁（在 `reserve_dispatch_quota` 之前执行）：
+    /// 拦截水图时仅记入 `relay_*` Token，不白扣 `group_model_calls` / `global_model_calls` / 随机体力。
+    pub(super) async fn run_flash_photo_gate_pre_quota(
+        &self,
+        msg: &NormalizedMessage,
+        batch: &DispatchedBatch,
+        resolved_images: &[ResolvedImage],
+    ) -> Option<Option<SemanticRouteHint>> {
+        let scope = msg.session_key();
+        match self
+            .vcp
+            .pre_screen_group_random_photo(&scope, resolved_images)
+            .await
+        {
+            Ok((worth, usage)) => {
+                let ts = self.now_ts();
+                let _ = self.store.record_relay_usage(&usage, ts);
+                if !worth {
+                    info!(
+                        msg_id = %msg.platform_message_id,
+                        relay_in = usage.relay_input_tokens,
+                        "视觉 Flash 前置晒图初筛拦截无聊水图（零主模型配额消耗）"
+                    );
+                    let _ = self.store.update_state(
+                        &msg.dedup_key,
+                        "no_reply",
+                        Some("vision_flash_photo_skip"),
+                        ts,
+                    );
+                    return None;
+                }
+                Some(Some(SemanticRouteHint {
+                    skip_vision_relay_gate: true,
+                    jev_prob_to_bot: batch.jev_prob_to_bot,
+                    followup_is_bystander: batch.followup_is_bystander,
+                    value_risk_neutral_mode: batch.jev_value_risk,
+                    replying_to_peer_bot: batch.is_peer_bot,
+                    suspected_hidden_meme: batch.jev_hidden_meme,
+                    ..Default::default()
+                }))
+            }
+            Err(err) => {
+                warn!(
+                    msg_id = %msg.platform_message_id,
+                    error = %err,
+                    "视觉 Flash 前置晒图初筛异常，保守跳过避免白扣主模型配额"
+                );
+                let _ = self.store.update_state(
+                    &msg.dedup_key,
+                    "no_reply",
+                    Some("vision_flash_photo_gate_failed"),
+                    self.now_ts(),
+                );
+                None
+            }
+        }
+    }
 }
 
 fn format_private_route_tail(

@@ -155,27 +155,33 @@ impl BridgeService {
         );
 
         // 启动原位恢复各群持久化热窗（严格从 window_start_id 起步，冷升级自动锚定起点与胶囊游标防黑洞）
+        let mut startup_overflow_catchup: Vec<(String, i64)> = Vec::new();
         if let Ok(group_ids) = store.list_persisted_group_ids() {
             let boot_ts = Utc::now().timestamp();
             let mut restored_total = 0usize;
             for gid in group_ids {
-                if let Ok((rows, _start_id)) = store.load_group_messages_from_window_start(
+                if let Ok((rows, start_id)) = store.load_group_messages_from_window_start(
                     &gid,
                     cfg.group_window_min,
                     cfg.group_window_max,
                     boot_ts,
                 ) {
+                    if start_id > 1 {
+                        let ep_cur = store
+                            .get_context_state(&format!("group_{gid}"))
+                            .map(|s| s.episode_cursor_id)
+                            .unwrap_or(0);
+                        let target_upper = start_id.saturating_sub(1);
+                        if target_upper > ep_cur {
+                            startup_overflow_catchup.push((gid.clone(), target_upper));
+                        }
+                    }
                     let entries: Vec<BufferedGroupEntry> = rows
                         .into_iter()
                         .map(|row| BufferedGroupEntry {
-                            db_id: row.id,
-                            message_id: row.message_id,
-                            sender_id: row.sender_id,
-                            sender_name: row.sender_name,
-                            timestamp: row.timestamp,
-                            content: row.content,
-                            images: Vec::new(),
-                            images_consumed: true,
+                            db_id: row.id, message_id: row.message_id, sender_id: row.sender_id,
+                            sender_name: row.sender_name, timestamp: row.timestamp,
+                            content: row.content, images: Vec::new(), images_consumed: true,
                             is_bot_self: row.is_bot_self,
                         })
                         .collect();
@@ -197,7 +203,7 @@ impl BridgeService {
         let inbound_sem = Arc::new(Semaphore::new(MAX_INBOUND_WS_TASKS));
         let (shutdown_tx, _) = watch::channel(false);
 
-        Ok(Self {
+        let svc = Self {
             cfg,
             store,
             buffer,
@@ -224,7 +230,16 @@ impl BridgeService {
             sample_roller: Arc::new(|_| None),
             ws_ack_timeout: Duration::from_secs(10),
             shutdown_tx: Arc::new(shutdown_tx),
-        })
+        };
+        if svc.cfg.enable_long_term_memory
+            && !startup_overflow_catchup.is_empty()
+            && tokio::runtime::Handle::try_current().is_ok()
+        {
+            for (gid, target_upper) in startup_overflow_catchup {
+                svc.spawn_overflow_episode_fold(format!("group_{gid}"), Some(gid), target_upper);
+            }
+        }
+        Ok(svc)
     }
 
     /// 第一阶段优雅停机：停接新业务消息并清空未到期防抖队列，同时保持 WS 与回执通道畅通供在途回复发完落盘。

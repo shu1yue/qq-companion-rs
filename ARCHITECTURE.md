@@ -73,7 +73,7 @@ src/
 ## 4. 三层无损记忆漏斗与三维关系图谱
 
 - **Tier 1（热窗）**：最近数十条原汁原味的群/私聊消息，进程重启时自动从 SQLite 恢复。
-- **Tier 2（阶段记忆胶囊 Episodes）**：每次热窗整块裁剪时，后台使用低价高速模型将溢出段落压缩为 1 条带时间范围与关键词的事件胶囊；近期胶囊常驻 Layer 1a，历史胶囊归档后支持按需检索。
+- **Tier 2（阶段记忆胶囊 Episodes）**：每次热窗整块裁剪时，后台使用低价高速模型将溢出段落压缩为 1 条带时间范围与关键词的事件胶囊；近期胶囊常驻 Layer 1b，历史胶囊归档后支持按需检索。
 - **Tier 3（长期档案 Profiles + 专题笔记 Notes + 关系图谱 Relations）**：
   - 定期对新增对话做后台异步提炼，并由 `memory_guard.rs` 拦截 PII（手机号/邮箱）、运维调试黑话、以及把同行 Bot/他人的言行错归到错误 QQ 上的跨实体串台；
   - 关系图谱用 `strength / warmth / dominance` 三轴配合 4 类社会契约存储，经时间半衰期衰减后以自然语言形式渲染给主脑，**绝不向主脑暴露冰冷浮点分**。
@@ -84,10 +84,10 @@ src/
 
 主对话模型通过标准 Function Calling 按需触发 4 个内置工具（单轮有最大步数与超时保护）：
 
-1. **`web_search`**：并发/降级调用 Serper（Google）与 Tavily，支持时效性新闻、事实核查与新梗检索；
-2. **`web_fetch`**：基于 `SafeHttpClient` 抓取指定 URL 正文并清洗 Markdown，支持从群聊近期缓存链接中直接提取；
-3. **`inspect_media`**：按引用编号 `#M1 / #I1` 按需查看历史图片、B 站/QQ 短视频，或通过 OneBot `get_record(mp3)` 拉取 QQ 原生语音条送入 Omni 音频模型识别歌词、旋律、语气与内容；
-4. **`search_memory`**：跨越热窗检索历史阶段胶囊与长期专题笔记。
+1. **`web_search`**：并发/降级调用 Serper（Google）、AnySearch 与 Tavily，支持时效性新闻、事实核查与新梗检索；
+2. **`read_webpage`**：基于 `SafeHttpClient` 抓取允许名单内的指定 URL 正文并清洗提取结构化文本，支持直接阅读群聊近期共享链接；
+3. **`inspect_media`**：按引用编号 `#M1` 或 B 站 BV 号按需查看 B 站/QQ 短视频，或通过 OneBot `get_record(mp3)` 拉取 QQ 原生语音条送入 Omni 音频模型识别歌词、旋律、语气与内容；
+4. **`reverse_image_search`**：对本轮附图调用视觉反搜（Serper Lens），识别梗图出处、动画/游戏角色或原图来源。
 
 ---
 

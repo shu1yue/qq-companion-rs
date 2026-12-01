@@ -349,6 +349,46 @@ pub(super) fn extract_leading_text_at_target(text: &str) -> Option<&str> {
     }
 }
 
+pub(super) fn is_substantive_human_message(
+    sender_id: &str,
+    is_bot_self: bool,
+    content: &str,
+    cfg: &crate::config::BridgeConfig,
+) -> bool {
+    if is_bot_self
+        || sender_id == cfg.bot_qq
+        || cfg.peer_bot_qq.contains(sender_id)
+        || cfg.blocked_bot_qq.contains(sender_id)
+    {
+        return false;
+    }
+    let mut s = content.trim();
+    loop {
+        let trimmed = s.trim_start();
+        if let Some(rest) = trimmed
+            .strip_prefix("[回复 ")
+            .or_else(|| trimmed.strip_prefix("[对 "))
+        {
+            if let Some(close) = rest.find(']') {
+                s = &rest[close + 1..];
+                continue;
+            }
+        }
+        s = trimmed;
+        break;
+    }
+    let cleaned = s
+        .replace("[未查看的历史图片]", "")
+        .replace("[图片]", "")
+        .replace("[表情包]", "")
+        .replace("[动画表情]", "")
+        .replace("[表情]", "")
+        .replace("[语音]", "")
+        .replace("[视频]", "")
+        .replace("[文件]", "");
+    cleaned.trim().chars().count() > 3
+}
+
 #[cfg(test)]
 mod tests {
     use super::{

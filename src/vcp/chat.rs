@@ -85,7 +85,7 @@ impl VcpClient {
             && !layer1a_trimmed.is_empty()
         {
             let h = Self::hash_text(layer1a_trimmed);
-            let warm = self.is_1h_pin_warm(&scope, h, Utc::now().timestamp());
+            let warm = self.is_1h_pin_warm(&scope, &route.target_model, h, Utc::now().timestamp());
             Explicit1hPinCtx { active_group: true, pin_warm: warm, has_images, layer1a_hash: h }
         } else {
             Explicit1hPinCtx { active_group: false, pin_warm: false, has_images, layer1a_hash: 0 }
@@ -174,6 +174,16 @@ impl VcpClient {
         })
     }
 
+    /// 在配额预占之前执行低成本视觉 Flash 晒图初筛，避免被拦截的水图白扣主模型日额度与体力。
+    pub async fn pre_screen_group_random_photo(
+        &self,
+        scope: &str,
+        images: &[ResolvedImage],
+    ) -> Result<(bool, VcpUsage), VcpError> {
+        let ep = format!("{}/chat/completions", self.cfg.vcp_group_base_url.trim_end_matches('/'));
+        self.screen_group_random_photo_with_flash(&ep, &self.cfg.vcp_group_api_key, scope, images).await
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn maybe_screen_group_random_photo(
         &self,
@@ -231,15 +241,17 @@ impl VcpClient {
                 max_pixels: Some(313_600),
             });
         }
+        let gate_messages = [
+            ChatMessage::text(
+                "system",
+                "你是群聊晒图初筛员。若只是普通水图、无聊表情包、纯日常随手拍或看不清的杂图，严格输出 `[WORTH_COMMENT: NO]`；若是有趣截图、游戏战绩、热点新闻或明显梗图值得接话，输出 `[WORTH_COMMENT: YES]` 并用一句话概括画面。",
+            ),
+            ChatMessage::with_content("user", MessageContent::Parts(user_parts)),
+        ];
+        let gate_user = format!("{scope}_photo_gate");
         let payload = ChatCompletionRequest {
-            model: self.cfg.vcp_vision_agent.clone(),
-            messages: vec![
-                ChatMessage::text(
-                    "system",
-                    "你是群聊晒图初筛员。若只是普通水图、无聊表情包、纯日常随手拍或看不清的杂图，严格输出 `[WORTH_COMMENT: NO]`；若是有趣截图、游戏战绩、热点新闻或明显梗图值得接话，输出 `[WORTH_COMMENT: YES]` 并用一句话概括画面。",
-                ),
-                ChatMessage::with_content("user", MessageContent::Parts(user_parts)),
-            ],
+            model: &self.cfg.vcp_vision_agent,
+            messages: &gate_messages,
             tools: None,
             tool_choice: None,
             stream: false,
@@ -247,7 +259,7 @@ impl VcpClient {
             thinking_budget: None,
             enable_search: None,
             search_options: None,
-            user: format!("{scope}_photo_gate"),
+            user: &gate_user,
         };
         let parsed = self
             .post_chat_completion(endpoint, api_key, &payload, Some(Duration::from_secs(20)), 500)
@@ -315,84 +327,52 @@ impl VcpClient {
             );
 
             let is_forced_tool_r0 = round == 0
-                && tool_choice
-                    .as_ref()
-                    .and_then(|v| v.get("type"))
-                    .and_then(|v| v.as_str())
-                    == Some("function");
+                && tool_choice.as_ref().and_then(|v| v.get("type")).and_then(|v| v.as_str()) == Some("function");
             let round_think_budget = if !route.is_dashscope {
                 None
             } else if is_forced_tool_r0 {
-                route
-                    .ds_think_budget
-                    .map(|b| b.min(FORCED_TOOL_ROUND0_THINK_BUDGET))
+                route.ds_think_budget.map(|b| b.min(FORCED_TOOL_ROUND0_THINK_BUDGET))
             } else {
                 route.ds_think_budget
             };
-
             let payload = ChatCompletionRequest {
-                model: route.target_model.clone(),
-                messages: messages.clone(),
-                tools: fixed_tool_schemas.clone(),
+                model: &route.target_model,
+                messages: messages.as_slice(),
+                tools: fixed_tool_schemas.as_deref(),
                 tool_choice,
                 stream: false,
-                enable_thinking: if route.is_dashscope {
-                    Some(route.ds_enable_think)
-                } else {
-                    None
-                },
+                enable_thinking: route.is_dashscope.then_some(route.ds_enable_think),
                 thinking_budget: round_think_budget,
                 enable_search,
                 search_options,
-                user: scope.to_string(),
+                user: scope,
             };
 
-            let parsed = match self
+            let parsed = self
                 .post_chat_completion(endpoint, route.api_key, &payload, Some(round_timeout), 500)
                 .await
-            {
-                Ok(p) => p,
-                Err(error) => {
-                    return Err(VcpCallError {
-                        error,
-                        partial_usage: total_usage,
-                    });
-                }
-            };
+                .map_err(|error| VcpCallError { error, partial_usage: total_usage.clone() })?;
             let round_usage = extract_api_usage(parsed.usage);
             total_usage.add_assign(&round_usage);
             if round == 0 && pin_ctx.active_group && !pin_ctx.has_images {
                 if !pin_ctx.pin_warm {
-                    self.record_1h_pin(scope, pin_ctx.layer1a_hash, Utc::now().timestamp());
+                    self.record_1h_pin(scope, &route.target_model, pin_ctx.layer1a_hash, Utc::now().timestamp());
                 } else if round_usage.cache_hit_tokens == 0 && round_usage.input_tokens >= 1024 {
-                    self.invalidate_1h_pin(scope);
+                    self.invalidate_1h_pin(scope, &route.target_model);
                 }
             }
 
             let Some(choice_msg) = parsed.choices.into_iter().next().map(|c| c.message) else {
-                return Err(VcpCallError {
-                    error: VcpError::EmptyChoices,
-                    partial_usage: total_usage,
-                });
+                return Err(VcpCallError { error: VcpError::EmptyChoices, partial_usage: total_usage });
             };
 
             let tool_calls = choice_msg.tool_calls.unwrap_or_default();
             if has_fc_tools && !tool_calls.is_empty() && round < max_rounds {
-                messages.push(ChatMessage::assistant_tool_calls(
-                    String::new(),
-                    tool_calls.clone(),
-                ));
+                messages.push(ChatMessage::assistant_tool_calls(String::new(), tool_calls.clone()));
                 let mut outputs = self
                     .execute_tool_round(
-                        registry,
-                        tool_calls,
-                        scope,
-                        trigger,
-                        allowed_fetch_urls,
-                        quoted_message_summary,
-                        group_context_block,
-                        private_history,
-                        images,
+                        registry, tool_calls, scope, trigger, allowed_fetch_urls,
+                        quoted_message_summary, group_context_block, private_history, images,
                     )
                     .await;
                 apply_round_output_budget(&mut outputs);
@@ -401,29 +381,20 @@ impl VcpClient {
                     && round == 0
                     && round + 1 < max_rounds;
                 append_round_tool_results(
-                    messages,
-                    allowed_fetch_urls,
-                    &mut total_usage,
-                    outputs,
-                    round + 1 == max_rounds,
-                    cache_last_tool_5m,
+                    messages, allowed_fetch_urls, &mut total_usage, outputs,
+                    round + 1 == max_rounds, cache_last_tool_5m,
                 );
                 continue;
             }
 
-            if let Some(txt) = choice_msg.content {
-                if !txt.trim().is_empty() {
-                    final_raw_text = Some(txt);
-                }
+            if let Some(txt) = choice_msg.content.filter(|t| !t.trim().is_empty()) {
+                final_raw_text = Some(txt);
             }
             break;
         }
 
         let Some(raw_text) = final_raw_text else {
-            return Err(VcpCallError {
-                error: VcpError::EmptyChoices,
-                partial_usage: total_usage,
-            });
+            return Err(VcpCallError { error: VcpError::EmptyChoices, partial_usage: total_usage });
         };
         Ok((raw_text, total_usage))
     }

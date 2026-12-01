@@ -19,7 +19,7 @@
 但“AI 辅助编写”绝不等于“能跑就行的草台代码”。为了让一个 AI 深度参与的 Rust 工程保持长期可维护与生产级稳定，本项目从早期就设立了极其严格的自动化工程门禁：
 
 - **硬性架构红线门禁（[`scripts/check_arch.sh`](scripts/check_arch.sh)）**：CI 强制校验 76 个 Rust 模块单文件生产代码 `<= 600` 行、单函数 `<= 160` 行；禁止裸 `reqwest::Client`（统一经由带 SSRF 防护与响应体上限的 `SafeHttpClient`）；禁止无界 `.text()/.bytes()`、禁止 `todo!()` 与 `.lock().unwrap()`。
-- **零警告静态检查与 116 项全链路回归测试**：`cargo clippy --all-targets -- -D warnings` 零警告；`tests/` 下 11,800+ 行 Mock 端到端集成测试覆盖 OneBot 协议、KV Prefix Cache 冻结边界、读空气概率门禁、并发防抢麦、记忆串台防护与离线深度重炼、视频/语音多模态工具与故障降级。
+- **零警告静态检查与 120 项全链路回归测试**：`cargo clippy --all-targets -- -D warnings` 零警告；`tests/` 下 12,000+ 行 Mock 端到端集成测试覆盖 OneBot 协议、KV Prefix Cache 冻结边界、读空气概率门禁、并发防抢麦、记忆串台防护与离线深度重炼、视频/语音多模态工具与故障降级。
 - **真实 2C2G 小主机生产实测数据**：
   - 全天高活跃实测常驻内存峰值 **~89 MB**（`0 B` Swap），单二进制轻量部署；
   - 旗舰大模型长群聊上下文 **KV Prefix Cache 命中率 56%+（单轮 62%+，连聊 75%～89%）**；
@@ -37,7 +37,7 @@
 | **System 1 读空气门禁** | 0 输出 Token 决策模型（支持 Google `gemini-decision-1` 优先 + 阿里云百炼 `SystemOne` 自动降级）并行评估 4 维信号：`talking_to_bot` / `private_peer_chat` / `closing_ack` / `open_hook` | 群友互相唠嗑、喊同行 Bot、礼貌收尾时不尴尬抢话；有真正好玩的话题才顺势接梗 |
 | **3 层无损记忆漏斗** | 原始消息热窗满额整块裁剪 → 自动折叠为 **阶段记忆胶囊（Episode）** → 后台提炼 **长期人物档案（Profile）** 与 **可检索笔记（Note）**；内置跨实体归属防串台校验 | 兼顾长时记忆与瘦身上下文，避免“记忆越攒越贵”和“把群友 A 的事张冠李戴到群友 B 头上” |
 | **三维动态社交关系图谱** | 持续追踪 `亲密度 × 温度 × 主导权` + 四类社会契约（共同分享 / 权威排序 / 平等匹配 / 市场定价），含时间半衰期与 1 跳 / 2 跳 Ego Graph 渲染；支持 `/graph` 查看群关系报告 | 让 Bot 分得清谁和谁是铁哥们、谁爱互怼、谁偏严肃，不再对所有群友用同一个“客服微笑” |
-| **4 工具按需多模态感官** | 主脑按需调用 `web_search`（Serper + Tavily 降级）、`web_fetch`（SSRF 防护 + 网页精读）、`inspect_media`（历史图片 / B 站与 QQ 短视频 / **QQ 原生语音唱歌听辨**）、`search_memory` | 默认不盲目拉图拉视频烧钱，需要核实时主脑自己“翻聊天记录、看图、看片、听歌、查谷歌” |
+| **4 工具按需多模态感官** | 主脑按需调用 `web_search`（Serper / AnySearch + Tavily 降级）、`read_webpage`（SSRF 防护 + 网页精读）、`inspect_media`（B 站与 QQ 短视频 / **QQ 原生语音唱歌听辨**）、`reverse_image_search`（以图搜图溯源） | 默认不盲目拉图拉视频烧钱，需要核实时主脑自己“看片、听歌、以图溯源、读网页、查谷歌” |
 | **拟人节奏与群控防护** | 体力槽动态浅睡 + **昼夜平滑随机预算释放（45% / 75% / 100%）** + 防抖合并连发 + 同行 Bot 单轮防循环接梗 + 反八股/书面破折号清洗 + 长文自动合并转发折叠 | 白天不透支晚间活跃度，不被群友连发刷屏拆碎语境，不会和群里其他 AI 无限互回死循环 |
 | **零依赖轻量架构** | 纯 Rust (`tokio` + `axum` + `rusqlite` bundled SQLite WAL)，无外部数据库、无 Redis、无 Python/Node 依赖 | 1C1G / 2C2G 低配 VPS 轻松常驻，重启自动热恢复近期群上下文 |
 
@@ -53,7 +53,7 @@ flowchart LR
     GATE -->|触发回复| CTX["4 层 KV Prefix Cache 拼装<br/>L0 静态底座 → L1 档案/胶囊<br/>→ L2 分块热窗 → L3 动态召回"]
     MEM <--> CTX
     CTX --> LLM["System 2 主对话引擎<br/>OpenAI 兼容 API (Qwen / GPT 等)"]
-    LLM <-->|Function Calling| TOOLS["4 感官工具<br/>web_search · web_fetch<br/>inspect_media (图/视频/语音) · search_memory"]
+    LLM <-->|Function Calling| TOOLS["4 感官工具<br/>web_search · read_webpage<br/>inspect_media (视频/语音) · reverse_image_search"]
     LLM --> FMT["自然化输出清洗<br/>反八股 · 分段节拍 · 长文折叠 · TTS"]
     FMT --> OB
 ```

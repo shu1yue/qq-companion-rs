@@ -408,9 +408,11 @@ impl BridgeService {
                 &self.cfg.vcp_group_base_url,
                 &self.cfg.vcp_group_agent,
             );
-            let can_screen_photo = (is_ds_group
-                && self.jev.as_ref().is_some_and(|j| j.supports_multimodal()))
-                || !self.cfg.vcp_vision_agent.trim().is_empty();
+            let has_dedicated_casual = !self.cfg.vcp_group_casual_agent.trim().is_empty()
+                && self.cfg.vcp_group_casual_agent != self.cfg.vcp_group_agent;
+            let can_screen_photo = self.jev.as_ref().is_some_and(|j| j.supports_multimodal())
+                || (is_ds_group && !self.cfg.vcp_vision_agent.trim().is_empty())
+                || (!is_ds_group && has_dedicated_casual);
             let has_real_photo = !msg.is_pure_forward
                 && can_screen_photo
                 && self.cfg.enable_image
@@ -529,7 +531,10 @@ impl BridgeService {
             if !coalesced_msg_ids.iter().any(|x| x == &first_msg_id) {
                 coalesced_msg_ids.push(first_msg_id.clone());
             }
-            if has_voice_record && !voice_msg_ids.iter().any(|x| x == &first_msg_id) {
+            if has_voice_record
+                && !msg.text.starts_with("（语音消息）：")
+                && !voice_msg_ids.iter().any(|x| x == &first_msg_id)
+            {
                 voice_msg_ids.push(first_msg_id);
             }
         }

@@ -36,7 +36,7 @@ impl BridgeService {
             return;
         };
 
-        let Some((resolved_images, consumed_img_ids)) = self
+        let Some((resolved_images, consumed_img_ids, had_direct_or_quoted_img)) = self
             .resolve_batch_images(&msg, trigger, &batch, &mut effective_text, start_ts)
             .await
         else {
@@ -104,6 +104,7 @@ impl BridgeService {
             effective_group_ctx.as_deref(),
             &resolved_images,
             &consumed_img_ids,
+            had_direct_or_quoted_img,
             is_pure_photo_turn,
             photo_route_hint,
             &quota_guard,
@@ -122,6 +123,7 @@ impl BridgeService {
         effective_group_ctx: Option<&str>,
         resolved_images: &[crate::media::ResolvedImage],
         consumed_img_ids: &[String],
+        had_direct_or_quoted_img: bool,
         is_pure_photo_turn: bool,
         photo_route_hint: Option<crate::vcp::SemanticRouteHint>,
         quota_guard: &ReservedQuotaGuard,
@@ -154,8 +156,7 @@ impl BridgeService {
                 None
             };
 
-        let recent_image_candidate = resolved_images
-            .is_empty()
+        let recent_image_candidate = (resolved_images.is_empty() && !had_direct_or_quoted_img)
             .then(|| (trigger != TriggerKind::GroupRandom).then(|| self.find_recent_image_candidate(msg, reserve_ts)))
             .flatten()
             .flatten();
@@ -494,15 +495,21 @@ impl BridgeService {
         };
 
         if batch.has_voice_record {
-            let already_transcribed_latest = msg.text.starts_with("（语音消息）：");
+            let already_transcribed_any = msg.text.starts_with("（语音消息）：")
+                || batch
+                    .coalesced_lines
+                    .iter()
+                    .any(|l| l.starts_with("（语音消息）："));
             let voice_ids: Vec<String> = if !batch.voice_msg_ids.is_empty() {
                 batch
                     .voice_msg_ids
                     .iter()
-                    .filter(|id| !(already_transcribed_latest && *id == &msg.platform_message_id))
+                    .filter(|id| {
+                        !(msg.text.starts_with("（语音消息）：") && *id == &msg.platform_message_id)
+                    })
                     .cloned()
                     .collect()
-            } else if !already_transcribed_latest && !msg.platform_message_id.is_empty() {
+            } else if !already_transcribed_any && !msg.platform_message_id.is_empty() {
                 vec![msg.platform_message_id.clone()]
             } else {
                 Vec::new()

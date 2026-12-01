@@ -442,6 +442,13 @@ fn apply_cq_tag(
                         .map(|s| s.trim().trim_start_matches('@').to_string())
                         .filter(|s| !s.is_empty())
                         .unwrap_or_else(|| format!("QQ:{qq}"));
+                    let inline_after_text = out.mention_bot
+                        || out.text_parts.iter().any(|p| !p.trim().is_empty());
+                    if inline_after_text {
+                        let token = format!("@{label}");
+                        out.text_parts.push(token.clone());
+                        out.user_text_parts.push(token);
+                    }
                     if !out.mentioned_targets.contains(&label) {
                         out.mentioned_targets.push(label);
                     }
@@ -525,7 +532,7 @@ fn unescape_cq(s: &str) -> String {
         .replace("&amp;", "&")
 }
 
-fn matches_bot_alias(lower_text: &str, lower_alias: &str) -> bool {
+pub fn matches_bot_alias(lower_text: &str, lower_alias: &str) -> bool {
     let alias = lower_alias.trim();
     if alias.is_empty() {
         return false;

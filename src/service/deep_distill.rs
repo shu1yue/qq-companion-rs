@@ -1,7 +1,7 @@
-use super::heuristics::{contains_banned_owner_label, contains_pii, is_memory_meta_chatter};
 use super::memory_guard::{
-    is_cross_user_summary_bleed, sanitize_combined_aliases, sanitize_distilled_topic_key,
-    scrub_cross_user_alias_claims_in_summary,
+    is_blocked_note_fields, is_blocked_profile_fields, is_cross_user_summary_bleed,
+    is_invalid_alias_note, record_accepted_profile_in_place, sanitize_combined_aliases,
+    sanitize_distilled_topic_key, scrub_cross_user_alias_claims_in_summary,
 };
 use super::memory_worker::{is_allowed_profile_uid, InflightScopeGuard};
 use super::BridgeService;
@@ -126,19 +126,13 @@ impl BridgeService {
     ) -> (usize, usize, usize) {
         let dyn_peer_names = self.resolve_dyn_peer_names(scope);
         let (mut p_upd, mut n_upd, mut n_del) = (0usize, 0usize, 0usize);
+        let mut live_profiles = profiles.to_vec();
         let mut accepted_summaries: Vec<(String, String)> = Vec::new();
         for p in batch.profiles {
             let uid = p.user_id.trim();
             if !is_allowed_profile_uid(uid, &self.cfg)
-                || contains_pii(&p.display_name)
-                || contains_pii(&p.aliases)
-                || contains_pii(&p.summary)
-                || contains_banned_owner_label(&p.display_name)
-                || contains_banned_owner_label(&p.aliases)
-                || contains_banned_owner_label(&p.summary)
-                || is_memory_meta_chatter(&p.aliases)
-                || is_memory_meta_chatter(&p.summary)
-                || is_cross_user_summary_bleed(&p.summary, uid, profiles, &accepted_summaries)
+                || is_blocked_profile_fields(&p.display_name, &p.aliases, &p.summary)
+                || is_cross_user_summary_bleed(&p.summary, uid, &live_profiles, &accepted_summaries)
             {
                 continue;
             }
@@ -146,7 +140,8 @@ impl BridgeService {
                 "",
                 &p.aliases,
                 uid,
-                profiles,
+                &p.display_name,
+                &live_profiles,
                 &self.cfg.bot_aliases,
                 &dyn_peer_names,
             );
@@ -154,7 +149,7 @@ impl BridgeService {
                 &p.summary,
                 uid,
                 &safe_aliases,
-                profiles,
+                &live_profiles,
                 &self.cfg.bot_aliases,
                 &dyn_peer_names,
             );
@@ -170,6 +165,15 @@ impl BridgeService {
                 now_ts,
             ) {
                 p_upd += 1;
+                record_accepted_profile_in_place(
+                    &mut live_profiles,
+                    scope,
+                    uid,
+                    &p.display_name,
+                    &safe_aliases,
+                    &clean_summary,
+                    now_ts,
+                );
                 accepted_summaries.push((uid.to_string(), clean_summary));
             }
         }
@@ -192,19 +196,12 @@ impl BridgeService {
         for n in batch.notes {
             let clean_key = sanitize_distilled_topic_key(&n.topic_key);
             if clean_key.is_empty()
-                || contains_pii(&clean_key)
-                || contains_pii(&n.content)
-                || contains_pii(&n.keywords)
-                || contains_banned_owner_label(&clean_key)
-                || contains_banned_owner_label(&n.content)
-                || contains_banned_owner_label(&n.keywords)
-                || is_memory_meta_chatter(&clean_key)
-                || is_memory_meta_chatter(&n.content)
+                || is_blocked_note_fields(&clean_key, &n.content, &n.keywords)
+                || is_invalid_alias_note(&clean_key, &n.content, &dyn_peer_names)
             {
                 continue;
             }
-            let _ = self.store.delete_memory_note(scope, &clean_key);
-            if let Ok((true, _)) = self.store.upsert_memory_note_with_effective_imp(
+            if let Ok(true) = self.store.replace_memory_note(
                 scope,
                 &clean_key,
                 &n.content,

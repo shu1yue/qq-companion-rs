@@ -306,6 +306,45 @@ impl Store {
         Ok(())
     }
 
+    /// WS 首段发送即失败（0 段发出）时：保留 `ws_send_failed` 状态与待补发缓存，
+    /// 但退还本次预占的群随机日次数与用户/群随机冷却，避免发不出去却白扣额度与锁死冷却。
+    pub fn refund_ws_zero_sent_quota(
+        &self,
+        scene: Scene,
+        trigger: TriggerKind,
+        target_id: &str,
+        sender_id: &str,
+        guard: &ReservedQuotaGuard,
+    ) -> Result<(), StoreError> {
+        let day = self.day_key(guard.reserve_ts);
+        let mut conn = lock_unpoisoned(&self.conn);
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if trigger == TriggerKind::GroupRandom {
+            let group_rand_daily_key = format!("random_replies:{target_id}");
+            dec_counter_tx(&tx, &day, &group_rand_daily_key, 1)?;
+            let rand_cd_key = format!("group_random:{target_id}");
+            restore_cooldown_tx(&tx, &rand_cd_key, guard.prev_group_random_cooldown_ts)?;
+        }
+        let user_cd_key = format!("user:{}:{}:{}", scene.as_str(), target_id, sender_id);
+        restore_cooldown_tx(&tx, &user_cd_key, guard.prev_user_cooldown_ts)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// 仅记录轻量初筛/中转层（如配额预占前的视觉 Flash 晒图初筛）的 Token 用量，
+    /// 不递增 `global_model_calls` / `group_model_calls` / `scope_calls`。
+    pub fn record_relay_usage(&self, usage: &VcpUsage, now_ts: i64) -> Result<(), StoreError> {
+        if usage.is_empty() {
+            return Ok(());
+        }
+        let day = self.day_key(now_ts);
+        let mut conn = lock_unpoisoned(&self.conn);
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        record_usage_tx(&tx, &day, usage, None)?;
+        tx.commit()?;
+        Ok(())
+    }
+
     /// 模型调用失败/90s 超时时：
     /// - 持久化记入所有已消费的 partial FC / Omni relay Token 与分群调用计数（消除隐形账单）；
     /// - 还原用户冷却、群随机冷却与未发出的随机日计数，方便群友重试 `@`。

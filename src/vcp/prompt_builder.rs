@@ -190,10 +190,23 @@ pub(super) fn build_private_messages(
     msgs
 }
 
+fn is_context_entry_header(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() >= 11
+        && b[0] == b'['
+        && b[3] == b':'
+        && b[6] == b':'
+        && b[9] == b']'
+        && b[10] == b' '
+        && [1, 2, 4, 5, 7, 8]
+            .into_iter()
+            .all(|i| b[i].is_ascii_digit() || b[i] == b'-')
+}
+
 /// 将 Append-only 分块群聊热窗拆成「字节级冻结前半截 + 活尾巴」：
+/// - 按消息时间戳头 `[HH:MM:SS] ` 锚定条数边界，杜绝把多行/合并转发消息拦腰劈成两半；
 /// - 切点固定在 `window_min - 1`（或跨过半步长后固定在 `window_min + half_stride - 1`），
-///   因切点末行之后必有至少 1 行，免疫连续表情包折叠改动，且在 20 条消息子周期内一字不动；
-/// - 拼接 `format!("{prefix}\n{tail}")` 与原 `ctx` 100% 字节等价，供 Explicit1h 温热期挂 BP3(5m)。
+///   在子周期内前半截一字不动，拼接 `format!("{prefix}\n{tail}")` 与原 `ctx` 100% 字节等价。
 pub(super) fn split_group_context_for_cache(
     ctx: &str,
     window_min: usize,
@@ -202,18 +215,28 @@ pub(super) fn split_group_context_for_cache(
     if window_min < 2 || ctx.is_empty() {
         return None;
     }
-    let nl_positions: Vec<usize> = ctx.match_indices('\n').map(|(i, _)| i).collect();
-    let total_lines = nl_positions.len() + 1;
-    if total_lines < window_min {
+    let use_header_anchors = is_context_entry_header(ctx);
+    let nl_positions: Vec<usize> = ctx
+        .match_indices('\n')
+        .filter_map(|(i, _)| {
+            if !use_header_anchors || is_context_entry_header(&ctx[i + 1..]) {
+                Some(i)
+            } else {
+                None
+            }
+        })
+        .collect();
+    let total_entries = nl_positions.len() + 1;
+    if total_entries < window_min {
         return None;
     }
     let half_stride = window_max.saturating_sub(window_min) / 2;
-    let split_lines = if half_stride >= 4 && total_lines >= window_min + half_stride {
+    let split_entries = if half_stride >= 4 && total_entries >= window_min + half_stride {
         window_min + half_stride - 1
     } else {
         window_min - 1
     };
-    let nl_idx = *nl_positions.get(split_lines.checked_sub(1)?)?;
+    let nl_idx = *nl_positions.get(split_entries.checked_sub(1)?)?;
     Some((&ctx[..nl_idx], &ctx[nl_idx + 1..]))
 }
 
@@ -472,5 +495,22 @@ mod tests {
             assert_eq!(prefix, base_60, "n={n} 时前 59 行冻结前缀必须一字不变");
             assert_eq!(format!("{prefix}\n{tail}"), full);
         }
+    }
+
+    #[test]
+    fn split_group_context_for_cache_never_splits_inside_multiline_entry() {
+        let mut entries: Vec<String> = (1..=38)
+            .map(|i| format!("[18:00:{i:02}] 群友{i}(QQ:2000{i}): 单行消息{i}"))
+            .collect();
+        entries.push("[18:00:39] 群友39(QQ:200039): 第一行\n第二行续写\n第三行结尾".to_string());
+        entries.push("[18:00:40] 群友40(QQ:200040): 最后一条".to_string());
+        let full = entries.join("\n");
+        let (prefix, tail) = split_group_context_for_cache(&full, 40, 80).unwrap();
+        assert!(
+            prefix.ends_with("第三行结尾"),
+            "多行消息必须完整留在前缀或尾巴，绝不拦腰劈断: {prefix}"
+        );
+        assert_eq!(tail, "[18:00:40] 群友40(QQ:200040): 最后一条");
+        assert_eq!(format!("{prefix}\n{tail}"), full);
     }
 }
