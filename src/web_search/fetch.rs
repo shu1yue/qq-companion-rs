@@ -40,7 +40,15 @@ pub(super) async fn fetch_webpage_impl(
         {
             ("direct", txt)
         }
-        Err(DirectFetchFailure::PolicyRejected(msg)) => return Err(msg),
+        Err(DirectFetchFailure::PolicyRejected(msg)) => {
+            if is_known_login_wall_domain(target_url) {
+                return Err(
+                    "该站点受登录墙或跨境网络/DNS 限制无法直连读取（已跳过收费抽取；请改用 web_search 搜标题关键词找公开转载或摘要）"
+                        .to_string(),
+                );
+            }
+            return Err(msg);
+        }
         direct_other => {
             let (fallback_text, redirected_url) = match &direct_other {
                 Ok((short_txt, final_u)) => (

@@ -65,7 +65,7 @@ impl BridgeService {
         };
         if is_pure_photo_turn {
             effective_text =
-                "（对方发来了一张图片/表情包，请直接甩出看完后的反应，严禁先描述画面内容）"
+                "（对方发来了一张图片，随口回一句即可，不必描述画面）"
                     .to_string();
         } else if trigger == TriggerKind::GroupRandom
             && !resolved_images.is_empty()

@@ -1,6 +1,7 @@
 use super::heuristics::{contains_banned_owner_label, contains_pii, is_memory_meta_chatter};
 use super::memory_guard::{
-    is_peer_bot_misattributed_to_self, sanitize_distilled_topic_key, strip_conflicting_aliases,
+    is_cross_user_summary_bleed, is_peer_bot_misattributed_to_self, sanitize_combined_aliases,
+    sanitize_distilled_topic_key, scrub_cross_user_alias_claims_in_summary,
 };
 use super::BridgeService;
 use crate::config::BridgeConfig;
@@ -358,6 +359,21 @@ impl BridgeService {
         });
     }
 
+    pub(super) fn resolve_dyn_peer_names(&self, scope: &str) -> Vec<String> {
+        scope
+            .strip_prefix("group_")
+            .map(|gid| {
+                self.cfg
+                    .peer_bot_qq
+                    .iter()
+                    .chain(self.cfg.blocked_bot_qq.iter())
+                    .map(|qq| self.buffer.resolve_qq_name(gid, &format!("QQ:{qq}")))
+                    .filter(|n| !n.trim().is_empty() && !n.starts_with("QQ:"))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     fn apply_distilled_batch(
         &self,
         scope: &str,
@@ -371,7 +387,9 @@ impl BridgeService {
         let mut static_changed = false;
 
         let existing_profiles = self.store.list_memory_profiles(scope).unwrap_or_default();
+        let dyn_peer_names = self.resolve_dyn_peer_names(scope);
 
+        let mut accepted_summaries: Vec<(String, String)> = Vec::new();
         for p in batch.profiles {
             let uid = p.user_id.trim();
             if !is_allowed_profile_uid(uid, &self.cfg)
@@ -387,18 +405,44 @@ impl BridgeService {
                 warn!(scope = %scope, user_id = %uid, "记忆落盘护栏拦截不合规人物档案");
                 continue;
             }
-            let safe_aliases = strip_conflicting_aliases(&p.aliases, uid, &existing_profiles);
-            match self.store.upsert_memory_profile(
+            if is_cross_user_summary_bleed(&p.summary, uid, &existing_profiles, &accepted_summaries)
+            {
+                warn!(scope = %scope, user_id = %uid, "记忆落盘护栏拦截跨用户模板串写档案");
+                continue;
+            }
+            let old_aliases = existing_profiles
+                .iter()
+                .find(|ep| ep.user_id == uid)
+                .map(|ep| ep.aliases.as_str())
+                .unwrap_or("");
+            let safe_aliases = sanitize_combined_aliases(
+                old_aliases,
+                &p.aliases,
+                uid,
+                &existing_profiles,
+                &self.cfg.bot_aliases,
+                &dyn_peer_names,
+            );
+            let clean_summary = scrub_cross_user_alias_claims_in_summary(
+                &p.summary,
+                uid,
+                &safe_aliases,
+                &existing_profiles,
+                &self.cfg.bot_aliases,
+                &dyn_peer_names,
+            );
+            match self.store.upsert_memory_profile_replacing_aliases(
                 scope,
                 uid,
                 &p.display_name,
                 &safe_aliases,
-                &p.summary,
+                &clean_summary,
                 now_ts,
             ) {
                 Ok(true) => {
                     p_cnt += 1;
                     static_changed = true;
+                    accepted_summaries.push((uid.to_string(), clean_summary));
                 }
                 Ok(false) => {}
                 Err(err) => warn!(scope = %scope, user_id = %uid, error = %err, "写入人物档案失败"),
@@ -456,17 +500,6 @@ impl BridgeService {
             {
                 continue;
             }
-            let dyn_peer_names: Vec<String> = scope
-                .strip_prefix("group_")
-                .map(|gid| {
-                    self.cfg
-                        .peer_bot_qq
-                        .iter()
-                        .map(|qq| self.buffer.resolve_qq_name(gid, qq))
-                        .filter(|n| !n.trim().is_empty() && !n.starts_with("QQ:"))
-                        .collect()
-                })
-                .unwrap_or_default();
             if (na == BOT_RELATION_NODE || nb == BOT_RELATION_NODE)
                 && is_peer_bot_misattributed_to_self(
                     &rel.note,
@@ -514,7 +547,7 @@ fn resolve_private_owner_name(
     "朋友".to_string()
 }
 
-fn is_allowed_profile_uid(uid: &str, cfg: &BridgeConfig) -> bool {
+pub(super) fn is_allowed_profile_uid(uid: &str, cfg: &BridgeConfig) -> bool {
     !uid.is_empty()
         && uid.bytes().all(|b| b.is_ascii_digit())
         && uid != cfg.bot_qq

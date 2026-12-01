@@ -3,16 +3,18 @@ mod prompts;
 use crate::config::BridgeConfig;
 use crate::media::ResolvedImage;
 use crate::net::{read_text_strict_limited, NetError, SafeHttpClient};
-use crate::util::truncate_chars;
+use crate::util::{lock_unpoisoned, truncate_chars};
 use prompts::{build_group_air_questions, build_intent_route_questions, build_photo_gate_questions};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use thiserror::Error;
-use tracing::warn;
+use tracing::{info, warn};
 
 const MAX_JEV_RESPONSE_BYTES: usize = 512 * 1024;
+const GOOGLE_INPUT_BLOCKED_COOLDOWN: Duration = Duration::from_secs(120);
 
 #[derive(Debug, Error)]
 pub enum JevError {
@@ -126,6 +128,7 @@ pub struct JevClient {
     bailian: Option<BailianBackend>,
     bot_name: String,
     bot_aliases_desc: String,
+    google_blocked_until: Arc<Mutex<Option<Instant>>>,
 }
 
 impl JevClient {
@@ -186,6 +189,7 @@ impl JevClient {
             bailian,
             bot_name,
             bot_aliases_desc,
+            google_blocked_until: Arc::new(Mutex::new(None)),
         }))
     }
 
@@ -283,16 +287,17 @@ impl JevClient {
         questions: Value,
         required_keys: &[&str],
     ) -> Result<(DecisionResponse, f64, &'static str), JevError> {
-        if let Some(google) = self.google.as_ref() {
+        let google_cooling = self.bailian.is_some()
+            && images.is_empty()
+            && lock_unpoisoned(&self.google_blocked_until)
+                .is_some_and(|until| Instant::now() < until);
+        if let Some(google) = self.google.as_ref().filter(|_| !google_cooling) {
             let (google_input, _) = build_google_multimodal_input(&text_state, images);
             match self
                 .call_google(google, google_input, questions.clone())
                 .await
                 .and_then(|(parsed, ms)| {
-                    if required_keys
-                        .iter()
-                        .all(|k| extract_optional_yes_prob(&parsed, k).is_some())
-                    {
+                    if required_keys.iter().all(|k| extract_optional_yes_prob(&parsed, k).is_some()) {
                         Ok((parsed, ms))
                     } else {
                         Err(JevError::MalformedResponse)
@@ -301,10 +306,13 @@ impl JevClient {
                 Ok((parsed, ms)) => return Ok((parsed, ms, "google")),
                 Err(err) => {
                     if self.bailian.is_some() {
-                        warn!(
-                            error = %err,
-                            "Google gemini-decision-1 调用异常或缺字段，自动无感降级回百炼 SystemOne"
-                        );
+                        if is_google_input_blocked_error(&err) {
+                            *lock_unpoisoned(&self.google_blocked_until) =
+                                Some(Instant::now() + GOOGLE_INPUT_BLOCKED_COOLDOWN);
+                            warn!(error = %err, cooldown_secs = GOOGLE_INPUT_BLOCKED_COOLDOWN.as_secs(), "Google gemini-decision-1 命中敏感词 400，启动短熔断直走百炼 SystemOne");
+                        } else {
+                            warn!(error = %err, "Google gemini-decision-1 调用异常或缺字段，自动无感降级回百炼 SystemOne");
+                        }
                     } else {
                         return Err(err);
                     }
@@ -465,10 +473,11 @@ impl JevClient {
 
         let (input, img_count) = build_google_multimodal_input(&text_state, images);
         if img_count == 0 {
-            warn!(
-                image_count = images.len(),
-                "待判图片无可用非表情包图（可能为表情包/GIF/超 2.4MB），跳过 Google 多模态晒图门禁"
-            );
+            if caption.trim().is_empty() {
+                warn!(image_count = images.len(), "纯图无可用非表情包图（可能为表情包/GIF/超 2.4MB），跳过 Google 多模态晒图门禁");
+            } else {
+                info!(image_count = images.len(), "带文消息附图不可用于 Google 晒图门禁，跳过图门禁继续按正文链路评估");
+            }
             return Err(JevError::MalformedResponse);
         }
         let (parsed, latency_ms) = self
@@ -568,6 +577,16 @@ fn build_google_multimodal_input(text_state: &str, images: &[ResolvedImage]) -> 
         parts.push(json!({ "type": "text", "text": text_state }));
         parts.append(&mut img_parts);
         (Value::Array(parts), count)
+    }
+}
+
+fn is_google_input_blocked_error(err: &JevError) -> bool {
+    match err {
+        JevError::HttpStatus { status: 400, summary } => {
+            let low = summary.to_ascii_lowercase();
+            low.contains("input blocked") || low.contains("sensitive words") || low.contains("safety")
+        }
+        _ => false,
     }
 }
 

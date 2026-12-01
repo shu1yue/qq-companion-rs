@@ -135,6 +135,7 @@ impl BridgeService {
             OwnerSleepCommand::Status { .. }
                 | OwnerSleepCommand::Stats { .. }
                 | OwnerSleepCommand::Graph { .. }
+                | OwnerSleepCommand::DeepDistill { .. }
         );
         let reply_text = self.execute_owner_command(cmd, msg, now_ts);
         let _ = self
@@ -305,6 +306,32 @@ impl BridgeService {
             }
             OwnerSleepCommand::Graph { target_group_id } => {
                 self.format_owner_graph(target_group_id.as_deref(), msg.group_id.as_deref(), now_ts)
+            }
+            OwnerSleepCommand::DeepDistill { target_group_id } => {
+                let (scope, gid) = match (target_group_id.as_deref(), msg.group_id.as_deref()) {
+                    (Some(g), _) => {
+                        if !self.cfg.allowed_group_ids.is_empty()
+                            && !self.cfg.allowed_group_ids.contains(g)
+                        {
+                            return format!("群号 {g} 不在当前白名单中，已忽略操作。");
+                        }
+                        (format!("group_{g}"), Some(g.to_string()))
+                    }
+                    (None, Some(cur)) => (format!("group_{cur}"), Some(cur.to_string())),
+                    (None, None) => (format!("private_{}", msg.sender_id), None),
+                };
+                let reply_target = msg.target_id().to_string();
+                match self.spawn_deep_memory_redistill(
+                    scope.clone(),
+                    gid,
+                    msg.scene,
+                    reply_target,
+                ) {
+                    Ok(()) => format!(
+                        "收到，已用旗舰模型启动 {scope} 的离线深度记忆重炼（对照近期证据清洗外号串台、流水账与重复笔记），完成后立刻汇报。"
+                    ),
+                    Err(err) => err,
+                }
             }
         }
     }

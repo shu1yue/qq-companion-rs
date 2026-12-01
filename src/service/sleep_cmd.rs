@@ -32,6 +32,9 @@ pub enum OwnerSleepCommand {
     Graph {
         target_group_id: Option<String>,
     },
+    DeepDistill {
+        target_group_id: Option<String>,
+    },
 }
 
 pub fn parse_owner_sleep_command(
@@ -142,6 +145,15 @@ fn parse_slash_command(raw: &str) -> Option<OwnerSleepCommand> {
                 });
             }
             Some(OwnerSleepCommand::Graph { target_group_id })
+        }
+        "deep_distill" | "deep_audit" | "redistill" | "重炼记忆" | "深度提炼" => {
+            if !remaining.is_empty() {
+                return Some(OwnerSleepCommand::InvalidCommandArg {
+                    cmd: "/deep_distill".to_string(),
+                    raw: remaining,
+                });
+            }
+            Some(OwnerSleepCommand::DeepDistill { target_group_id })
         }
         _ => None,
     }

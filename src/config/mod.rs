@@ -168,7 +168,7 @@ impl BridgeConfig {
             load_vcp_credentials()?;
         let cache_mode = parse_cache_mode("CACHE_MODE")?;
         let group_window_min = parse_num("GROUP_WINDOW_MIN", 30)?;
-        let group_window_max = parse_num("GROUP_WINDOW_MAX", 85)?;
+        let group_window_max = parse_num("GROUP_WINDOW_MAX", 120)?;
         let cfg = Self {
             bind_addr: opt_env("BRIDGE_BIND_ADDR").unwrap_or_else(|| "0.0.0.0:8080".into()),
             onebot_ws_path: opt_env("ONEBOT_WS_PATH").unwrap_or_else(|| "/onebot/v11/ws".into()),
@@ -202,7 +202,7 @@ impl BridgeConfig {
             private_window_min: parse_num("PRIVATE_WINDOW_MIN", 16)?,
             private_window_max: parse_num("PRIVATE_WINDOW_MAX", 28)?,
             episode_active_hours: parse_num("EPISODE_ACTIVE_HOURS", 24)?,
-            episode_min_keep: parse_num("EPISODE_MIN_KEEP", 8)?,
+            episode_min_keep: parse_num("EPISODE_MIN_KEEP", 12)?,
             cache_mode,
             jev_endpoint: opt_env("JEV_ENDPOINT").unwrap_or_else(|| {
                 "https://trial.cn-beijing.maas.aliyuncs.com/compatible-mode/v1/systemone".into()
@@ -235,8 +235,8 @@ impl BridgeConfig {
             light_sleep_min_secs: parse_num("LIGHT_SLEEP_MIN_SECS", 2700)?,
             light_sleep_max_secs: parse_num("LIGHT_SLEEP_MAX_SECS", 3300)?,
             private_daily_limit: parse_num("PRIVATE_DAILY_LIMIT", 40)?,
-            group_daily_limit: parse_num("GROUP_DAILY_LIMIT", 80)?,
-            group_random_soft_stop_calls: parse_num("GROUP_RANDOM_SOFT_STOP_CALLS", 65)?,
+            group_daily_limit: parse_num("GROUP_DAILY_LIMIT", 90)?,
+            group_random_soft_stop_calls: parse_num("GROUP_RANDOM_SOFT_STOP_CALLS", 76)?,
             model_call_daily_limit: parse_num("MODEL_CALL_DAILY_LIMIT", 120)?,
             user_cooldown_seconds: parse_num("USER_COOLDOWN_SECONDS", 20)?,
             private_cooldown_seconds: parse_num("PRIVATE_COOLDOWN_SECONDS", 0)?,

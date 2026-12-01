@@ -84,6 +84,16 @@ pub struct FoldedEpisodeBatch {
     pub episode: Option<FoldedEpisode>,
 }
 
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct DeepRedistillBatch {
+    #[serde(default)]
+    pub profiles: Vec<DistilledProfile>,
+    #[serde(default)]
+    pub notes: Vec<DistilledNote>,
+    #[serde(default)]
+    pub delete_note_keys: Vec<String>,
+}
+
 impl VcpClient {
     fn resolve_distill_endpoint(
         &self,
@@ -145,8 +155,8 @@ impl VcpClient {
 }}\n\
 规则：\n\
 1. 若没有值得长期记住的新事实，直接返回 {{\"profiles\":[],\"notes\":[],\"relations\":[]}}；\n\
-2. 人物档案中 `aliases` 只填群友明确互称的外号（如 阿明、老林），必须严格核对 `(QQ:纯数字)` 本人自称或他人明确点名，**严禁把甲的外号、游戏偏好或经历串写到乙的档案里**；`summary` 需在已有档案基础上更新合并，不丢旧重点（但若本批聊天中本人或群友明确纠正了旧档案里的错误事实，如饮食/习惯/称呼等，必须立即删改旧错信息，绝不保留已被证伪的旧条目）；末尾的“相处印象”根据长期真实互动自然缓慢演化；\n\
-3. **重点沉淀群内黑话与科普过的暗梗**：若聊天中反复出现特定群梗/谐音称呼或有群友专门科普解释了某个暗梗，务必提炼进 `notes`（`topic_key` 用 `群梗:<词>` / `黑话:<词>` / `称呼:<词>`，或在已有目录中严格复用原 `topic_key`，`keywords` 写齐原词与常见谐音变体）；\n\
+2. 人物档案中 `aliases` 只填群友明确互称的本人外号（如 阿明、老林），必须严格核对 `(QQ:纯数字)` 本人自称或他人明确点名，**严禁把甲的外号/经历/简介模板串写复制到乙的档案里，也严禁在 `summary` 正文里替乙认领甲的外号，严禁把群内同行 AI 的外号或泛称（如 好姐妹、群友）写进人类群友的 `aliases`**；**`summary` 只沉淀跨天稳定的长期底色（性格、常玩游戏、常用设备、作息、职业/偏好等），严禁写“本次聊天中/今天刚刚”这类一次性流水账（近期动态已由阶段胶囊承载）**；若群友只是复制粘贴了其他 AI 的记忆日志/截图文本，严禁把日志里的动作安到粘贴者本人头上；若本批聊天明确纠正了旧档案或旧笔记里的错误/过时事实，必须同步删改对应 `profile` 与旧 `topic_key` 的 `note`；明显夸张玩梗数字须注明“玩梗自嘲”而非当真；\n\
+3. **重点沉淀群内黑话与科普过的暗梗**：若聊天中反复出现特定群梗/谐音称呼或有群友专门科普解释了某个暗梗，务必提炼进 `notes`（`topic_key` 用 `群梗:<词>` / `黑话:<词>` / `称呼:<词>`，或在已有目录中严格复用原 `topic_key`，`keywords` 写齐原词与常见谐音变体）。**严格分类与核实**：`称呼:<词>` 仅限明确指向某位具体群友的稳定外号（严禁把反问句、通用网络流行语标成 `称呼:`）；**严禁对不确定的梗或作品名脑补原作出处、角色名或乱配英文副标题，不确定出处时只描述群内实际用法**；**同行 AI 的零散戏称统一合并进对应汇总词条，不要每出现一个新戏称就另建单条笔记，也不要把同行 AI 随口科普的一次性知识点写成长期笔记**；严禁漏拼/错拼人名缩写，严禁把转发/路人事迹与群友亲属混为一体，严禁标题键与正文人物错位；未经核实的群聊八卦吐槽不得冠以 `科普:`；\n\
 4. `importance` 为 1~5 整数（5=核心高频群梗或用户明确托付记住的事，4=重要长期背景或刚被科普的群黑话/称呼映射，3=一般长期记忆）；若已有目录中存在同一话题 `topic_key`，严格复用不新建重复词条；\n\
 5. 严禁记录机器人自己的台词设定、临时自封外号；\n\
 6. 严禁把群里其他 AI 机器人的外号误记成 {bot_name} 自己；\n\
@@ -266,6 +276,113 @@ impl VcpClient {
         })?;
         Ok((batch, usage))
     }
+
+    /// 旗舰模型离线溯源深度重炼：用强推理模型对照近期阶段胶囊与原始聊天证据，
+    /// 一次性交叉审计并清洗跨人外号串台、粘贴日志误归属、一次性流水账、词源脑补与同义分裂笔记。
+    pub async fn deep_redistill_memories(
+        &self,
+        scene: Scene,
+        scope: &str,
+        profiles_block: &str,
+        notes_block: &str,
+        evidence_block: &str,
+    ) -> Result<(DeepRedistillBatch, VcpUsage), VcpError> {
+        let (base_url, api_key, flagship_model) = match scene {
+            Scene::Private => (
+                self.cfg.vcp_private_base_url.as_str(),
+                self.cfg.vcp_private_api_key.as_str(),
+                self.cfg.vcp_private_agent.as_str(),
+            ),
+            Scene::Group => (
+                self.cfg.vcp_group_base_url.as_str(),
+                self.cfg.vcp_group_api_key.as_str(),
+                self.cfg.vcp_group_agent.as_str(),
+            ),
+        };
+        let is_ds = is_dashscope_backend(base_url, flagship_model);
+        let sys = "你是严谨的长期记忆总审计师。请对照下方【现有档案】【现有笔记】和【核查证据】，执行一次深度溯源重炼。\n\
+请严格只输出一个合法 JSON 对象（不要任何解释文字）：\n\
+{\n\
+  \"profiles\": [{\"user_id\": \"纯数字QQ号\", \"display_name\": \"当前昵称\", \"aliases\": \"清洗后的本人外号\", \"summary\": \"去水提纯后的长期稳定背景(170字内，末尾附相处印象)\"}],\n\
+  \"notes\": [{\"topic_key\": \"规范主题键\", \"content\": \"清洗/合并后的清晰准确释义\", \"keywords\": \"关键词1,变体2\", \"importance\": 4}],\n\
+  \"delete_note_keys\": [\"需删除的重复分裂键或完全错误的旧键\"]\n\
+}\n\
+审计铁律：\n\
+1. **只输出需要修正、清洗或合并的条目**，原本干净准确的档案与笔记无需重复输出；若全部干净则返回三项全空 JSON；\n\
+2. **严打跨人外号/经历串台**：核对全员外号表，若甲的 `aliases` 或 `summary` 正文误认了乙的专属外号、或把他人粘贴的 AI 记忆日志当成粘贴者本人动作、或把一次修bug/抽卡/购物等一次性流水账（如“本次聊天中…”）写进了永久档案，必须重写剔除；\n\
+3. **严打词源脑补与同义裂变**：若某条笔记编造了未经证据支持的作品出处或错误英文副标，必须纠正为群内真实用法；若同一主题分裂出多条笔记（如拼写微差或分类前缀不同），保留最优一条输出在 `notes`，把其余冗余旧键放进 `delete_note_keys`；\n\
+4. 严禁虚构未在档案或证据中出现的新事实，严禁写入运维/提示词/隐私信息，严禁出现“号主”字眼。";
+
+        let user_prompt = format!(
+            "【现有群友档案】\n{profiles_block}\n\n【现有记忆笔记】\n{notes_block}\n\n【近期核查证据】\n{}",
+            if evidence_block.trim().is_empty() {
+                "（暂无近期证据，仅做档案与笔记内部交叉核验去重）"
+            } else {
+                evidence_block
+            }
+        );
+        let endpoint = format!("{}/chat/completions", base_url.trim_end_matches('/'));
+        let payload = ChatCompletionRequest {
+            model: flagship_model.to_string(),
+            messages: vec![
+                ChatMessage::text("system", sys),
+                ChatMessage::text("user", user_prompt),
+            ],
+            tools: None,
+            tool_choice: None,
+            stream: false,
+            enable_thinking: if is_ds { Some(true) } else { None },
+            thinking_budget: if is_ds { Some(1500) } else { None },
+            enable_search: None,
+            search_options: None,
+            user: format!("{scope}_deep_redistill"),
+        };
+        let parsed = self
+            .post_chat_completion(&endpoint, api_key, &payload, Some(Duration::from_secs(120)), 160)
+            .await?;
+        let raw = parsed
+            .choices
+            .into_iter()
+            .next()
+            .and_then(|c| c.message.content)
+            .unwrap_or_default();
+        let usage = extract_api_usage(parsed.usage);
+        let batch = parse_deep_redistill_json(&raw).ok_or_else(|| VcpError::ParseFailed {
+            context: "deep_redistill_memories",
+            preview: truncate_chars(raw.trim(), 200),
+        })?;
+        Ok((batch, usage))
+    }
+}
+
+pub fn parse_deep_redistill_json(raw: &str) -> Option<DeepRedistillBatch> {
+    let stripped = strip_code_fences(raw);
+    let try_parse = |s: &str| -> Option<DeepRedistillBatch> {
+        let val: serde_json::Value = serde_json::from_str(s).ok()?;
+        let obj = val.as_object()?;
+        if !obj.contains_key("profiles")
+            && !obj.contains_key("notes")
+            && !obj.contains_key("delete_note_keys")
+        {
+            return None;
+        }
+        serde_json::from_value::<DeepRedistillBatch>(val).ok()
+    };
+    if let Some(parsed) = try_parse(stripped) {
+        return Some(parsed);
+    }
+    if let (Some(start), Some(end)) = (stripped.find('{'), stripped.rfind('}')) {
+        if end > start {
+            if let Some(parsed) = try_parse(&stripped[start..=end]) {
+                return Some(parsed);
+            }
+        }
+    }
+    warn!(
+        raw_preview = %truncate_chars(raw.trim(), 240),
+        "旗舰深度记忆重炼 JSON 解析失败"
+    );
+    None
 }
 
 fn strip_code_fences(raw: &str) -> &str {

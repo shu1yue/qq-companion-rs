@@ -150,19 +150,24 @@ impl BridgeService {
             }
         }
 
+        let has_direct_or_quoted_img = !batch.quoted_images.is_empty()
+            || batch.merged_images.iter().any(|m| !m.is_sticker);
         let resolved_images = self.download_image_attachments(&target_image_atts).await;
-        if !target_image_atts.is_empty() {
-            if resolved_images.is_empty() && effective_text.trim().is_empty() {
+        if !target_image_atts.is_empty() && resolved_images.is_empty() {
+            if effective_text.trim().is_empty()
+                || (trigger == TriggerKind::GroupRandom && has_direct_or_quoted_img)
+            {
                 warn!(
                     msg_id = %msg.platform_message_id,
-                    "纯图片消息下载/解析失败，跳过调用避免瞎编看图结果"
+                    trigger = ?trigger,
+                    "附带或引用图片加载/解析失败且未显式点名，跳过调用避免图裂瞎编锐评"
                 );
                 let _ = self
                     .store
                     .mark_pre_model_failed(&msg.dedup_key, "image_fetch_failed", reserve_ts);
                 return None;
             }
-            if resolved_images.is_empty() {
+            if has_direct_or_quoted_img || trigger != TriggerKind::GroupRandom {
                 effective_text.push_str("\n（注：对方附带或引用了一张图片但网络加载失败了，请如实说明没刷出来，千万不要瞎编图片内容）");
             }
         }
@@ -475,7 +480,7 @@ impl BridgeService {
                 warn!(
                     msg_id = %msg.platform_message_id,
                     error = %err,
-                    "Google Jev 多模态晒图门禁异常，保守放过避免随机水图白烧旗舰大脑"
+                    "Google Jev 多模态晒图门禁异常，保守跳过回复避免随机水图白烧旗舰大脑"
                 );
                 let _ = self.store.update_state(
                     &msg.dedup_key,

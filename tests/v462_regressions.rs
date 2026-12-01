@@ -2599,6 +2599,365 @@ async fn test_v4101_reply_at_peer_yield_gif_sticker_skip_and_episode_identity() 
     );
 }
 
+/// 18. 热窗整块裁切与 Layer 1a/1b 解耦回归：
+///     1) 热窗 30->85 触发 56 条整块裁切时，必须 1 次折叠完整吃下 56 条（绝不再切出孤儿碎片胶囊）；
+///     2) 热窗裁切后仅刷新 Layer 1b（新胶囊），绝不顺带强刷 Layer 1a 稳态前缀缓存（BP2 字节级保持不变）。
+#[tokio::test]
+async fn test_v4103_window_trim_keeps_layer1a_and_single_episode_batch() {
+    let tmp = TempDir::new().unwrap();
+    let priv_url = spawn_mock_vcp(MockVcpState::new("ok")).await;
+    let grp_vcp = MockVcpState::new("收到");
+    let grp_url = spawn_mock_vcp(grp_vcp.clone()).await;
+
+    let mut cfg = make_test_config(&tmp, priv_url, grp_url);
+    cfg.vcp_group_agent = "qwen4-max".to_string();
+    cfg.vcp_group_casual_agent = "qwen4-max".to_string();
+    cfg.cache_mode = CacheMode::Explicit1h;
+    cfg.enable_long_term_memory = true;
+    cfg.memory_distill_batch_size = 999;
+    cfg.group_window_min = 30;
+    cfg.group_window_max = 85;
+    cfg.bot_self_memory_max = 0;
+    cfg.episode_active_hours = 24;
+    cfg.episode_min_keep = 12;
+    cfg.user_cooldown_seconds = 0;
+    cfg.group_burst_cooldown_seconds = 0;
+    cfg.group_daily_limit = 50;
+    cfg.model_call_daily_limit = 50;
+
+    let store = Store::open(&cfg.data_dir, cfg.timezone_offset_hours).unwrap();
+    let t0 = 1_795_800_000i64;
+    store
+        .upsert_memory_profile("group_70001", "20001", "阿伟", "伟哥", "Layer1a 稳态初版档案", t0 - 100)
+        .unwrap();
+
+    let fake_now = Arc::new(AtomicI64::new(t0));
+    let clock = fake_now.clone();
+    let svc = BridgeService::new(cfg.clone(), store.clone())
+        .unwrap()
+        .with_test_hooks(
+            Arc::new(move || clock.load(Ordering::SeqCst)),
+            Arc::new(|_| Some(0.99)),
+            Duration::from_secs(2),
+        );
+    let svc_handle = svc.clone();
+    let addr = spawn_bridge(svc).await;
+    let mut ws = connect_test_ws(addr, &cfg.onebot_token, 9601).await;
+
+    grp_vcp.enqueue_reply("首轮收到");
+    ws.send_event(json!({
+        "post_type": "message", "message_type": "group", "group_id": 70001,
+        "message_id": "v4103_init", "user_id": 20001, "time": fake_now.load(Ordering::SeqCst),
+        "sender": { "card": "阿伟" },
+        "message": [
+            { "type": "at", "data": { "qq": "10001" } },
+            { "type": "text", "data": { "text": " 初始化一下上下文" } }
+        ]
+    }));
+    let _ = ws.recv_outbound().await;
+
+    store
+        .upsert_memory_profile("group_70001", "20001", "阿伟", "伟哥", "Layer1a 不该中途击穿的新版档案", t0 + 5)
+        .unwrap();
+    svc_handle.mark_static_memory_dirty("group_70001", false);
+
+    grp_vcp.enqueue_reply(
+        r#"{"episode":{"summary":"群友连续聊了选车与机箱风道，一口气折叠完整 56 条","keywords":"选车,机箱,风道"}}"#,
+    );
+    for i in 1..=84 {
+        fake_now.fetch_add(2, Ordering::SeqCst);
+        ws.send_event(json!({
+            "post_type": "message", "message_type": "group", "group_id": 70001,
+            "message_id": format!("v4103_m_{i}"), "user_id": 20002, "time": fake_now.load(Ordering::SeqCst),
+            "sender": { "card": "小林" },
+            "message": format!("连续聊天第{i}句讨论机箱散热和买车配置")
+        }));
+        if i % 20 == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+    tokio::time::sleep(Duration::from_millis(350)).await;
+
+    let fold_reqs: Vec<Value> = grp_vcp
+        .all_requests()
+        .into_iter()
+        .filter(|r| r["user"].as_str() == Some("group_70001_episode_fold"))
+        .collect();
+    assert_eq!(fold_reqs.len(), 1, "30->85 裁切 56 条溢出消息必须一次性折为 1 颗胶囊: {}", fold_reqs.len());
+
+    fake_now.fetch_add(10, Ordering::SeqCst);
+    grp_vcp.enqueue_reply("裁切后照常接话");
+    ws.send_event(json!({
+        "post_type": "message", "message_type": "group", "group_id": 70001,
+        "message_id": "v4103_after", "user_id": 20001, "time": fake_now.load(Ordering::SeqCst),
+        "sender": { "card": "阿伟" },
+        "message": [
+            { "type": "at", "data": { "qq": "10001" } },
+            { "type": "text", "data": { "text": " 裁切完你还稳着吗" } }
+        ]
+    }));
+    let _ = ws.recv_outbound().await;
+
+    let chat_reqs: Vec<Value> = grp_vcp
+        .all_requests()
+        .into_iter()
+        .filter(|r| r["user"].as_str() == Some("group_70001"))
+        .collect();
+    assert_eq!(chat_reqs.len(), 2);
+    let sys1 = chat_reqs[0]["messages"][0]["content"].as_array().unwrap();
+    let sys2 = chat_reqs[1]["messages"][0]["content"].as_array().unwrap();
+    assert_eq!(sys1[1]["text"], sys2[1]["text"], "热窗整块裁切绝不能强刷 Layer 1a 稳态档案块");
+    let sys2_joined: String = sys2.iter().filter_map(|p| p["text"].as_str()).collect::<Vec<_>>().join("\n");
+    assert!(sys2_joined.contains("一口气折叠完整 56 条"));
+    assert!(!sys2_joined.contains("不该中途击穿的新版档案"));
+}
+
+/// 19. 目录时效排序、笔记近重复拦截、历史脏外号清除与裂图静默跳过回归
+#[tokio::test]
+async fn test_v4104_catalog_recency_note_dedup_alias_scrub_and_broken_image_skip() {
+    let tmp = TempDir::new().unwrap();
+    let store = Store::open(&tmp.path().join("db"), 8).unwrap();
+    let t0 = 1_795_900_000i64;
+    let scope = "group_70002";
+
+    for i in 1..=5 {
+        store
+            .upsert_memory_note(scope, &format!("AAA旧词条{i}"), &format!("旧内容编号{i}用于测试目录截断排序行为"), "旧词", 3, t0 + i)
+            .unwrap();
+    }
+    store
+        .upsert_memory_note(scope, "ZZZ核心群梗", "核心高频群梗必须始终出现在蒸馏目录里供模型复用", "核心群梗", 5, t0)
+        .unwrap();
+    store
+        .upsert_memory_note(
+            scope,
+            "科普:香水平替推荐",
+            "清甜果香平替推荐：样本A还原度较高、样本B性价比适中、样本C留香略短；原版基础款本身已是守门员价位，低价替代品多为刺鼻酒精味",
+            "香水,平替,果香",
+            3,
+            t0 + 100,
+        )
+        .unwrap();
+
+    let catalog = store.list_note_catalog_asc(scope, 3).unwrap();
+    let keys: Vec<&str> = catalog.iter().map(|(k, _, _)| k.as_str()).collect();
+    assert!(keys.contains(&"ZZZ核心群梗") && keys.contains(&"科普:香水平替推荐"));
+
+    let (changed_trunc, _) = store
+        .upsert_memory_note_with_effective_imp(
+            scope,
+            "科普:某果香平替推荐",
+            "清甜果香平替推荐：样本A还原度较高、样本B性价比适中、样本C留香略短；原版基础款本身",
+            "果香,平替",
+            3,
+            t0 + 200,
+        )
+        .unwrap();
+    assert!(!changed_trunc);
+    assert_eq!(store.list_memory_notes(scope).unwrap().len(), 7);
+
+    let (changed_distinct, _) = store
+        .upsert_memory_note_with_effective_imp(
+            scope,
+            "科普:冬季护肤选购",
+            "清甜果香平替推荐之外，群友还详细讨论了冬季护手霜与唇部磨砂的成分表，强调神经酰胺与凡士林封层搭配最适合干燥地区防静电和起皮",
+            "护手霜,唇部磨砂,护肤",
+            3,
+            t0 + 210,
+        )
+        .unwrap();
+    assert!(changed_distinct);
+    assert_eq!(store.list_memory_notes(scope).unwrap().len(), 8);
+
+    store
+        .upsert_memory_profile(scope, "20010", "阿明", "明明、PeerBot、grok", "夜猫子打牌群友", t0)
+        .unwrap();
+    let scrubbed = store
+        .upsert_memory_profile_replacing_aliases(scope, "20010", "阿明", "明明", "夜猫子打牌群友", t0 + 10)
+        .unwrap();
+    assert!(scrubbed);
+    assert_eq!(store.get_profile_aliases(scope, "20010").unwrap().as_deref(), Some("明明"));
+
+    let tmp_rt = TempDir::new().unwrap();
+    let priv_url = spawn_mock_vcp(MockVcpState::new("ok")).await;
+    let grp_vcp = MockVcpState::new("正常文本接话");
+    let grp_url = spawn_mock_vcp(grp_vcp.clone()).await;
+    let mut cfg = make_test_config(&tmp_rt, priv_url, grp_url);
+    cfg.enable_image = true;
+    cfg.enable_dynamic_sleep = false;
+    cfg.random_reply_rate = 1.0;
+    cfg.random_reply_cooldown_seconds = 0;
+    cfg.user_cooldown_seconds = 0;
+    cfg.group_burst_cooldown_seconds = 0;
+    cfg.group_debounce_ms = 50;
+    let rt_store = Store::open(&cfg.data_dir, cfg.timezone_offset_hours).unwrap();
+    let svc = BridgeService::new(cfg.clone(), rt_store.clone())
+        .unwrap()
+        .with_test_hooks(Arc::new(move || t0), Arc::new(|_| Some(0.01)), Duration::from_millis(300));
+    let addr = spawn_bridge(svc).await;
+    let mut ws = connect_test_ws(addr, &cfg.onebot_token, 9602).await;
+    ws.send_event(json!({
+        "post_type": "message", "message_type": "group", "group_id": 70001,
+        "message_id": "v4104_broken_img", "user_id": 20010, "time": t0,
+        "sender": { "card": "阿明" },
+        "message": [
+            { "type": "image", "data": { "url": "http://127.0.0.1:1/broken.png" } },
+            { "type": "text", "data": { "text": "快看我发的这张图离谱不离谱" } }
+        ]
+    }));
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    assert_eq!(grp_vcp.all_requests().len(), 0);
+    ws.send_event(json!({
+        "post_type": "message", "message_type": "group", "group_id": 70001,
+        "message_id": "v4104_normal_txt", "user_id": 20011, "time": t0 + 1,
+        "sender": { "card": "阿伟" },
+        "message": "刚才那场比赛最后绝杀真的太刺激了"
+    }));
+    let out = ws.recv_outbound().await;
+    assert_eq!(out["action"], "send_group_msg");
+    assert_eq!(grp_vcp.all_requests().len(), 1);
+}
+
+/// 20. 截断边界保护、核心主题键去重、Google 400 短熔断与 `/deep_distill` 深度重炼回归
+#[tokio::test]
+async fn test_v4107_guards_google_400_cooldown_and_deep_distill() {
+    use axum::{routing::post, Json, Router};
+    use qq_companion_rs::jev::JevClient;
+    use qq_companion_rs::store::truncate_profile_summary;
+
+    let long_sum = format!(
+        "{}，近期研究读取本地Mod配置文件；相处印象：爱折腾的熟人",
+        "喜欢策略游戏与硬件组装".repeat(18)
+    );
+    let clipped = truncate_profile_summary(&long_sum, 220);
+    assert!(clipped.chars().count() <= 220);
+    assert!(!clipped.contains("本地Mo；") && !clipped.ends_with("Mo"));
+    assert!(clipped.contains("相处印象：爱折腾的熟人"));
+
+    let tmp = TempDir::new().unwrap();
+    let store = Store::open(tmp.path(), 8).unwrap();
+    let scope = "group_70001";
+    let t0 = 1_796_000_000i64;
+    store
+        .upsert_memory_note(scope, "黑话:桌上冒险", "合作剧情卡牌桌游，群友常在周末约线下面团一起推主线剧本", "桌上冒险,面团", 3, t0)
+        .unwrap();
+    let (dup_changed, _) = store
+        .upsert_memory_note_with_effective_imp(
+            scope,
+            "科普:桌上冒险(Fake Subtitle)",
+            "不用主持人的合作剧情打牌桌游，一群玩家组队推主线剧情防止全灭",
+            "桌上冒险,桌游",
+            4,
+            t0 + 60,
+        )
+        .unwrap();
+    assert!(dup_changed);
+    assert_eq!(store.list_memory_notes(scope).unwrap().len(), 1);
+
+    let g_hits = Arc::new(AtomicUsize::new(0));
+    let b_hits = Arc::new(AtomicUsize::new(0));
+    let g_cnt = g_hits.clone();
+    let b_cnt = b_hits.clone();
+    let mock_router = Router::new()
+        .route(
+            "/google/decisions",
+            post(move || {
+                let c = g_cnt.clone();
+                async move {
+                    c.fetch_add(1, Ordering::SeqCst);
+                    (
+                        axum::http::StatusCode::BAD_REQUEST,
+                        Json(json!({
+                            "error": { "message": "Input blocked: The prompt contains sensitive words that violate Google's policy" }
+                        })),
+                    )
+                }
+            }),
+        )
+        .route(
+            "/bailian/decisions",
+            post(move || {
+                let c = b_cnt.clone();
+                async move {
+                    c.fetch_add(1, Ordering::SeqCst);
+                    Json(json!({
+                        "answers": {
+                            "talking_to_bot": { "probabilities": { "yes": 0.1, "no": 0.9 } },
+                            "private_peer_chat": { "probabilities": { "yes": 0.2, "no": 0.8 } },
+                            "closing_ack": { "probabilities": { "yes": 0.1, "no": 0.9 } },
+                            "open_hook": { "probabilities": { "yes": 0.85, "no": 0.15 } }
+                        }
+                    }))
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, mock_router).await;
+    });
+
+    let mut jcfg = make_test_config(&tmp, "http://127.0.0.1:1".into(), "http://127.0.0.1:1".into());
+    jcfg.jev_google_endpoint = format!("http://{mock_addr}/google/decisions");
+    jcfg.jev_google_api_key = "test-key".into();
+    jcfg.jev_endpoint = format!("http://{mock_addr}/bailian/decisions");
+    jcfg.jev_api_key = "test-key".into();
+    jcfg.jev_model = "system-one".into();
+    let jev = JevClient::from_config(&jcfg).unwrap().unwrap();
+    let v1 = jev.evaluate_group_air(Some("群聊上下文"), None, &[], "阿明", "消息1").await.unwrap();
+    let v2 = jev.evaluate_group_air(Some("群聊上下文"), None, &[], "阿明", "消息2").await.unwrap();
+    assert_eq!(v1.provider, "bailian");
+    assert_eq!(v2.provider, "bailian");
+    assert_eq!(g_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(b_hits.load(Ordering::SeqCst), 2);
+
+    let tmp_rt = TempDir::new().unwrap();
+    let priv_url = spawn_mock_vcp(MockVcpState::new("ok")).await;
+    let grp_vcp = MockVcpState::new(
+        r#"{"profiles":[{"user_id":"20010","display_name":"阿明","aliases":"明明","summary":"主玩策略游戏与主机外设；本次聊天中确认其外号“强哥”；相处印象：务实爱聊游戏的熟人"}],"notes":[{"topic_key":"群梗:记账本","content":"群内调侃翻旧账和记黑历史的通用梗","keywords":"记账本,翻旧账","importance":4}],"delete_note_keys":["群梗:旧重复键"]}"#,
+    );
+    let grp_url = spawn_mock_vcp(grp_vcp.clone()).await;
+    let mut cfg = make_test_config(&tmp_rt, priv_url, grp_url);
+    cfg.owner_qq = "88888".to_string();
+    cfg.enable_long_term_memory = true;
+    let rt_store = Store::open(&cfg.data_dir, cfg.timezone_offset_hours).unwrap();
+    rt_store
+        .upsert_memory_profile(scope, "20001", "阿强", "强哥", "硬件党，常分享装机配置", t0)
+        .unwrap();
+    rt_store
+        .upsert_memory_profile(scope, "20010", "阿明", "明明、强哥", "主玩策略游戏；本次聊天中确认其外号“强哥”", t0)
+        .unwrap();
+    rt_store
+        .upsert_memory_note(scope, "群梗:记账本", "错误脑补的原作出处说明", "记账本", 3, t0)
+        .unwrap();
+    rt_store
+        .upsert_memory_note(scope, "群梗:旧重复键", "重复旧词条待合并删除", "重复键", 3, t0)
+        .unwrap();
+    let svc = BridgeService::new(cfg.clone(), rt_store.clone())
+        .unwrap()
+        .with_test_hooks(Arc::new(move || t0 + 10), Arc::new(|_| Some(0.99)), Duration::from_secs(2));
+    let addr = spawn_bridge(svc).await;
+    let mut ws = connect_test_ws(addr, &cfg.onebot_token, 9603).await;
+    ws.send_event(json!({
+        "post_type": "message", "message_type": "private", "user_id": 88888,
+        "message_id": "v4107_deep_cmd", "time": t0 + 10,
+        "sender": { "nickname": "阿伟" },
+        "message": "/deep_distill 70001"
+    }));
+    let ack = ws.recv_outbound().await;
+    assert!(ack["params"]["message"][0]["data"]["text"].as_str().unwrap_or("").contains("离线深度记忆重炼"));
+    let report = ws.recv_outbound().await;
+    assert!(report["params"]["message"][0]["data"]["text"].as_str().unwrap_or("").contains("深度记忆重炼完成"));
+    let cleaned_profs = rt_store.list_memory_profiles(scope).unwrap();
+    let aming = cleaned_profs.iter().find(|p| p.user_id == "20010").unwrap();
+    assert_eq!(aming.aliases, "明明");
+    assert!(!aming.summary.contains("强哥"));
+    let cleaned_notes = rt_store.list_memory_notes(scope).unwrap();
+    assert_eq!(cleaned_notes.len(), 1);
+    assert_eq!(cleaned_notes[0].topic_key, "群梗:记账本");
+    assert!(cleaned_notes[0].content.contains("翻旧账"));
+}
+
 
 
 

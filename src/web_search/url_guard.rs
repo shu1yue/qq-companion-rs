@@ -145,7 +145,7 @@ pub(super) fn is_known_login_wall_domain(url: &str) -> bool {
         .ok()
         .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
         .unwrap_or_default();
-    const LOGIN_WALL_HOSTS: [&str; 11] = [
+    const LOGIN_WALL_HOSTS: [&str; 12] = [
         "zhihu.com",
         "xiaohongshu.com",
         "weibo.com",
@@ -155,6 +155,7 @@ pub(super) fn is_known_login_wall_domain(url: &str) -> bool {
         "toutiao.com",
         "x.com",
         "twitter.com",
+        "reddit.com",
         "mp.weixin.qq.com",
         "tieba.baidu.com",
     ];
@@ -230,6 +231,7 @@ mod tests {
             ]
         );
         assert!(is_known_login_wall_domain("https://x.com/nvidia/status/123"));
+        assert!(is_known_login_wall_domain("https://www.reddit.com/r/Gunpla/comments/123"));
         assert!(is_known_login_wall_domain("https://mp.weixin.qq.com/s/abc"));
         assert!(is_known_login_wall_domain("https://tieba.baidu.com/p/999"));
     }

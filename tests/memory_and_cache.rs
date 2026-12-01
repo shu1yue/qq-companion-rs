@@ -621,20 +621,39 @@ async fn test_v4_frozen_static_memory_hot_freeze_and_explicit_refresh() {
         "显式“记住”后下一轮必须立即刷新静态前缀，拿到最新档案与核心笔记"
     );
 
-    // Turn 5: 再次普通标脏并空闲 700s (>= 600s) -> 自动刷新拿到 V4 档案！
+    // Turn 5: 再次普通标脏并空闲 700s (< 1200s 隐式缓存温热期) -> 仍冻结防击穿；满 1300s (>= 1200s) -> 自动刷新拿到 V4 档案！
     store
         .upsert_memory_profile("group_70001", "20004", "老D", "D哥", "空闲刷新档案V4", t0 + 300)
         .unwrap();
     svc.mark_static_memory_dirty("group_70001", false);
     fake_now.store(t0 + 910, Ordering::SeqCst);
-    grp_vcp.enqueue_reply("回5");
+    grp_vcp.enqueue_reply("回5a");
     ws.send_event(json!({
         "post_type": "message", "message_type": "group", "group_id": 70001,
-        "message_id": "freeze_5_idle", "user_id": 20001, "time": t0 + 910,
+        "message_id": "freeze_5_warm", "user_id": 20001, "time": t0 + 910,
         "sender": { "card": "老A" },
         "message": [
             { "type": "at", "data": { "qq": "10001" } },
-            { "type": "text", "data": { "text": " 隔了十几分钟回来问候" } }
+            { "type": "text", "data": { "text": " 隔了十一分钟回来问候" } }
+        ]
+    }));
+    let _ = ws.recv_outbound().await;
+    let warm_req = grp_vcp.last_request().unwrap();
+    let s5_warm = static_prefix(warm_req["messages"][0]["content"].as_str().unwrap());
+    assert!(
+        !s5_warm.contains("空闲刷新档案V4"),
+        "implicit 模式下 11 分钟温热期（< 1200s）不得提前刷脏 Layer 1a 击穿隐式缓存"
+    );
+
+    fake_now.store(t0 + 2200, Ordering::SeqCst);
+    grp_vcp.enqueue_reply("回5b");
+    ws.send_event(json!({
+        "post_type": "message", "message_type": "group", "group_id": 70001,
+        "message_id": "freeze_5_idle", "user_id": 20001, "time": t0 + 2200,
+        "sender": { "card": "老A" },
+        "message": [
+            { "type": "at", "data": { "qq": "10001" } },
+            { "type": "text", "data": { "text": " 隔了二十多分钟回来问候" } }
         ]
     }));
     let _ = ws.recv_outbound().await;
@@ -642,7 +661,7 @@ async fn test_v4_frozen_static_memory_hot_freeze_and_explicit_refresh() {
     let s5 = static_prefix(last_req["messages"][0]["content"].as_str().unwrap());
     assert!(
         s5.contains("空闲刷新档案V4"),
-        "会话空闲 >= 600s 且 dirty 时应自动刷新静态快照"
+        "会话空闲 >= 1200s 且 dirty 时应自动刷新静态快照"
     );
 }
 

@@ -1,4 +1,5 @@
 use super::heuristics::{contains_banned_owner_label, contains_pii, is_memory_meta_chatter};
+use super::memory_guard::{sanitize_episode_keywords, sanitize_episode_summary};
 use super::memory_worker::{is_substantive_human_message, InflightScopeGuard};
 use super::BridgeService;
 use crate::models::Scene;
@@ -7,15 +8,30 @@ use chrono::TimeZone;
 use tracing::{info, warn};
 
 const MIN_SUBSTANTIVE_MSGS_FOR_EPISODE_FOLD: usize = 4;
-const EPISODE_FOLD_GROUP_BATCH: usize = 50;
+const MIN_SUBSTANTIVE_MSGS_NO_BOT_GROUP_FOLD: usize = 8;
+const EPISODE_FOLD_GROUP_BATCH: usize = 72;
+const EPISODE_FOLD_GROUP_BATCH_MAX: usize = 120;
+const EPISODE_FOLD_MIN_GROUP_TAIL: usize = 20;
+const EPISODE_FOLD_MIN_GROUP_SPAN_SECS: i64 = 60;
 const EPISODE_FOLD_PRIVATE_BATCH: usize = 24;
 const EPISODE_FOLD_MAX_CATCHUP_ITERS: usize = 4;
+
+struct OverflowTranscript {
+    scene: Scene,
+    transcript: String,
+    start_ts: i64,
+    end_ts: i64,
+    max_id: i64,
+    substantive_cnt: usize,
+    bot_participated: bool,
+    group_stride: usize,
+}
 
 impl BridgeService {
     /// 热窗分块溢出自动折叠任务（独立 `episode_cursor_id` 驱动 + 有界追赶循环）：
     /// 1) 职责正交：只生成阶段记忆胶囊，绝不覆写永久人物档案；
     /// 2) 每轮重读 `window_start_id` 追赶至最新裁切边界（最多 4 批），消除在途撞锁漏折与故障积压黑洞；
-    /// 3) 新胶囊落盘后置 `force_refresh = true`，确保私聊与群聊下一轮立即可见零失忆。
+    /// 3) 整个追赶循环结束后仅置一次 `Layer 1b` 脏标记，避免裁切前+多批落盘重复击穿前缀缓存。
     pub(super) fn spawn_overflow_episode_fold(
         &self,
         scope: String,
@@ -30,6 +46,7 @@ impl BridgeService {
         tokio::spawn(async move {
             let _guard = inflight_guard;
             let bot_name = svc.cfg.bot_primary_name().to_string();
+            let mut any_inserted = false;
             for _iter in 0..EPISODE_FOLD_MAX_CATCHUP_ITERS {
                 let ctx_state = svc.store.get_context_state(&scope).unwrap_or_default();
                 let target_upper = trim_upper_id.max(ctx_state.window_start_id.saturating_sub(1));
@@ -37,23 +54,37 @@ impl BridgeService {
                     break;
                 }
                 let now_ts = svc.now_ts();
-                let Some((scene, transcript, start_ts, end_ts, max_id, substantive_cnt)) = svc
-                    .load_overflow_transcript(
-                        &scope,
-                        group_id.as_deref(),
-                        ctx_state.episode_cursor_id,
-                        target_upper,
-                        &bot_name,
-                        now_ts,
-                    )
-                else {
+                let Some(batch) = svc.load_overflow_transcript(
+                    &scope,
+                    group_id.as_deref(),
+                    ctx_state.episode_cursor_id,
+                    target_upper,
+                    &bot_name,
+                    now_ts,
+                ) else {
                     break;
                 };
 
-                if substantive_cnt < MIN_SUBSTANTIVE_MSGS_FOR_EPISODE_FOLD {
+                let min_substantive = if batch.scene == Scene::Group
+                    && !batch.bot_participated
+                    && batch.group_stride >= 20
+                {
+                    MIN_SUBSTANTIVE_MSGS_NO_BOT_GROUP_FOLD
+                } else {
+                    MIN_SUBSTANTIVE_MSGS_FOR_EPISODE_FOLD
+                };
+                if batch.substantive_cnt < min_substantive {
                     if svc
                         .store
-                        .append_memory_episode(&scope, start_ts, end_ts, max_id, "", "", now_ts)
+                        .append_memory_episode(
+                            &scope,
+                            batch.start_ts,
+                            batch.end_ts,
+                            batch.max_id,
+                            "",
+                            "",
+                            now_ts,
+                        )
                         .is_err()
                     {
                         break;
@@ -63,7 +94,7 @@ impl BridgeService {
 
                 match svc
                     .vcp
-                    .fold_overflow_episode(scene, &scope, &bot_name, &transcript)
+                    .fold_overflow_episode(batch.scene, &scope, &bot_name, &batch.transcript)
                     .await
                 {
                     Ok((folded, usage)) => {
@@ -80,13 +111,22 @@ impl BridgeService {
                                     && !is_memory_meta_chatter(s)
                                     && !is_memory_meta_chatter(&ep.keywords)
                             })
-                            .map(|ep| (ep.summary, ep.keywords))
+                            .map(|ep| {
+                                (
+                                    sanitize_episode_summary(&ep.summary, &bot_name),
+                                    sanitize_episode_keywords(
+                                        &ep.keywords,
+                                        &bot_name,
+                                        &svc.cfg.bot_aliases,
+                                    ),
+                                )
+                            })
                             .unwrap_or_default();
                         let inserted = match svc.store.append_memory_episode(
                             &scope,
-                            start_ts,
-                            end_ts,
-                            max_id,
+                            batch.start_ts,
+                            batch.end_ts,
+                            batch.max_id,
                             &ep_summary,
                             &ep_kw,
                             now_ts,
@@ -98,12 +138,12 @@ impl BridgeService {
                             }
                         };
                         if inserted {
-                            svc.mark_episodes_dirty(&scope);
+                            any_inserted = true;
                         }
                         info!(
                             scope = %scope,
                             episode_saved = inserted,
-                            cursor_end_id = max_id,
+                            cursor_end_id = batch.max_id,
                             in_tokens = usage.input_tokens,
                             out_tokens = usage.output_tokens,
                             "热窗溢出阶段记忆胶囊折叠落盘完成"
@@ -120,6 +160,9 @@ impl BridgeService {
                     }
                 }
             }
+            if any_inserted || (group_id.is_some() && svc.cfg.bot_self_memory_max > 0) {
+                svc.mark_episodes_dirty(&scope);
+            }
         });
     }
 
@@ -131,18 +174,36 @@ impl BridgeService {
         up_to_id: i64,
         bot_name: &str,
         now_ts: i64,
-    ) -> Option<(Scene, String, i64, i64, i64, usize)> {
+    ) -> Option<OverflowTranscript> {
         if let Some(gid) = group_id {
+            let stride = self
+                .cfg
+                .group_window_max
+                .saturating_sub(self.cfg.group_window_min)
+                .saturating_add(1);
+            let batch_cap = stride.clamp(EPISODE_FOLD_GROUP_BATCH, EPISODE_FOLD_GROUP_BATCH_MAX);
             let rows = self
                 .store
-                .list_group_messages_in_range(gid, after_id, up_to_id, EPISODE_FOLD_GROUP_BATCH)
+                .list_group_messages_in_range(gid, after_id, up_to_id, batch_cap)
                 .unwrap_or_default();
             if rows.is_empty() {
                 return None;
             }
+            // 防止追赶边界残余几条尾巴（<20 条）被单独折成孤儿碎片胶囊：暂留游标待下次热窗裁切一并折叠
+            if stride >= 20 && rows.len() < EPISODE_FOLD_MIN_GROUP_TAIL {
+                return None;
+            }
             let s_ts = rows.first().map(|r| r.timestamp).unwrap_or(now_ts);
             let e_ts = rows.last().map(|r| r.timestamp).unwrap_or(now_ts);
+            // 防止高频刷屏 1 分钟内切出 0 分钟碎片胶囊（如 EP [23:42~23:42]）：无严重积压时延后至下一批合并
+            if stride >= 20
+                && e_ts.saturating_sub(s_ts) < EPISODE_FOLD_MIN_GROUP_SPAN_SECS
+                && up_to_id.saturating_sub(after_id) <= batch_cap as i64
+            {
+                return None;
+            }
             let m_id = rows.last().map(|r| r.id).unwrap_or(up_to_id);
+            let bot_participated = rows.iter().any(|r| r.is_bot_self);
             let sub = rows
                 .iter()
                 .filter(|r| {
@@ -167,7 +228,16 @@ impl BridgeService {
                 })
                 .collect::<Vec<_>>()
                 .join("\n");
-            Some((Scene::Group, text, s_ts, e_ts, m_id, sub))
+            Some(OverflowTranscript {
+                scene: Scene::Group,
+                transcript: text,
+                start_ts: s_ts,
+                end_ts: e_ts,
+                max_id: m_id,
+                substantive_cnt: sub,
+                bot_participated,
+                group_stride: stride,
+            })
         } else {
             let turns = self
                 .store
@@ -191,7 +261,16 @@ impl BridgeService {
                 })
                 .collect::<Vec<_>>()
                 .join("\n");
-            Some((Scene::Private, text, s_ts, e_ts, m_id, sub))
+            Some(OverflowTranscript {
+                scene: Scene::Private,
+                transcript: text,
+                start_ts: s_ts,
+                end_ts: e_ts,
+                max_id: m_id,
+                substantive_cnt: sub,
+                bot_participated: true,
+                group_stride: 0,
+            })
         }
     }
 }

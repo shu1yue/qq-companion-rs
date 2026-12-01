@@ -113,7 +113,11 @@ impl Store {
         Ok(picked)
     }
 
-    /// 对超过常驻窗口的归档历史情景胶囊按关键词动态召回（自动跳过机器人别名防误触发风暴）。
+    /// 对超过常驻窗口的归档历史情景胶囊按关键词动态召回（自动跳过机器人别名与高频虚词防误触发风暴）：
+    /// 1) 完整关键词精确命中（+4）；
+    /// 2) 3~8 字纯中文复合关键词（如“代吃蛋糕”“汕头早餐”）额外拆分首尾 2 字核心词元做兜底命中（+2），
+    ///    解决用户聊“蛋糕”却漏召回“代吃蛋糕”胶囊的问题；
+    /// 3) 关键词未命中时按标点/换行切分查询短语去匹配胶囊摘要（+1）。
     pub fn recall_archived_episodes(
         &self,
         scope: &str,
@@ -139,9 +143,14 @@ impl Store {
              LIMIT 400",
         )?;
         let rows = stmt.query_map(params![scope, before_id], map_episode_row)?;
-        let query_tokens: Vec<String> = split_tokens(&query_lower)
+        let query_tokens: Vec<String> = split_query_clauses(&query_lower)
             .into_iter()
-            .filter(|t| t.chars().count() >= 2 && !is_bot_alias_token(t, &bot_aliases_lower))
+            .filter(|t| {
+                let len = t.chars().count();
+                (2..=12).contains(&len)
+                    && !is_bot_alias_token(t, &bot_aliases_lower)
+                    && !is_cjk_recall_stopword(t)
+            })
             .map(String::from)
             .collect();
         let mut scored: Vec<(i64, MemoryEpisodeRecord)> = Vec::new();
@@ -151,17 +160,30 @@ impl Store {
             let mut seen_kw: HashSet<String> = HashSet::new();
             for tok in split_tokens(&ep.keywords) {
                 let low = tok.to_lowercase();
-                if is_bot_alias_token(&low, &bot_aliases_lower) || !seen_kw.insert(low.clone()) {
+                if is_bot_alias_token(&low, &bot_aliases_lower)
+                    || is_cjk_recall_stopword(&low)
+                    || !seen_kw.insert(low.clone())
+                {
                     continue;
                 }
                 if keyword_matches_query(&query_lower, &low) {
-                    hits += 2;
+                    hits += 4;
+                    continue;
+                }
+                for sub in extract_compound_cjk_subterms(&low) {
+                    if !is_bot_alias_token(&sub, &bot_aliases_lower)
+                        && !is_cjk_recall_stopword(&sub)
+                        && keyword_matches_query(&query_lower, &sub)
+                    {
+                        hits += 2;
+                        break;
+                    }
                 }
             }
             if hits == 0 && !query_tokens.is_empty() {
                 let sum_lower = ep.summary.to_lowercase();
                 for qt in &query_tokens {
-                    if qt.chars().count() >= 2 && keyword_matches_query(&sum_lower, qt) {
+                    if keyword_matches_query(&sum_lower, qt) {
                         hits += 1;
                     }
                 }
@@ -287,4 +309,116 @@ fn map_episode_row(r: &rusqlite::Row<'_>) -> Result<MemoryEpisodeRecord, rusqlit
         keywords: r.get(6)?,
         created_ts: r.get(7)?,
     })
+}
+
+const CJK_RECALL_STOPWORDS: &[&str] = &[
+    "闲聊", "吐槽", "调侃", "互怼", "玩梗", "水贴", "日常", "讨论", "话题", "群友", "自己",
+    "今天", "昨天", "昨晚", "明天", "没有", "什么", "这个", "那个", "可以", "因为", "所以",
+    "问题", "大家", "感觉", "其实", "觉得", "一下", "一个", "不是", "还是", "但是", "如果",
+    "然后", "已经", "就是", "怎么", "应该", "时候", "现在", "我们", "你们", "他们", "表示",
+    "认为", "指出", "提及", "分享", "询问", "确认", "结论", "内容", "聊天", "回复", "记录",
+    "相关", "其他", "或者", "而且", "确实", "真的", "非常", "比较", "一般", "主要", "具体",
+    "进行", "发生", "出现", "导致", "引发",
+];
+
+fn is_cjk_char(c: char) -> bool {
+    ('\u{4E00}'..='\u{9FFF}').contains(&c)
+}
+
+fn is_cjk_recall_stopword(tok: &str) -> bool {
+    CJK_RECALL_STOPWORDS.contains(&tok)
+}
+
+/// 从 3~8 字纯中文复合关键词中提取首尾 2 字核心词元（如 `代吃蛋糕` -> `["代吃", "蛋糕"]`、`阿萨姆奶茶` -> `["阿萨", "奶茶"]`）
+fn extract_compound_cjk_subterms(kw_lower: &str) -> Vec<String> {
+    let chars: Vec<char> = kw_lower.chars().collect();
+    if chars.len() < 3 || chars.len() > 8 || !chars.iter().all(|c| is_cjk_char(*c)) {
+        return Vec::new();
+    }
+    let head: String = chars[..2].iter().collect();
+    let tail: String = chars[chars.len() - 2..].iter().collect();
+    if head == tail {
+        vec![head]
+    } else {
+        vec![head, tail]
+    }
+}
+
+fn split_query_clauses(raw: &str) -> Vec<&str> {
+    raw.split([
+        ',', '，', '、', '/', '|', ' ', '\t', '\n', '\r', ';', '；', ':', '：', '。', '！', '？',
+        '!', '?', '（', '）', '(', ')', '“', '”', '"', '「', '」', '《', '》', '…',
+    ])
+    .map(str::trim)
+    .filter(|s| !s.is_empty())
+    .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn recall_archived_episodes_hits_compound_cjk_keywords_and_multiline_clauses() {
+        let dir = tempdir().unwrap();
+        let store = Store::open(&dir.path().join("ep.db"), 8).unwrap();
+        let scope = "group_100";
+        store
+            .append_memory_episode(
+                scope,
+                1000,
+                1100,
+                10,
+                "小星主张甜食无国界并提议让阿明代吃蛋糕以解馋。",
+                "甜食, 代吃蛋糕, 阿明",
+                1100,
+            )
+            .unwrap();
+        store
+            .append_memory_episode(
+                scope,
+                1200,
+                1300,
+                20,
+                "大家日常闲聊吐槽天气与上班，无实质结论。",
+                "日常吐槽, 闲聊, 天气",
+                1300,
+            )
+            .unwrap();
+        store
+            .append_memory_episode(
+                scope,
+                1400,
+                1500,
+                30,
+                "群友分享精品手冲咖啡与黑森林蛋糕做法。",
+                "手冲咖啡, 蛋糕",
+                1500,
+            )
+            .unwrap();
+
+        let aliases = vec!["小星".to_string(), "星澜".to_string()];
+
+        // 1) 聊“蛋糕”时，完整关键词 `蛋糕` (+4) 排第一，复合词 `代吃蛋糕` (+2) 也能稳稳召回！
+        let recalled = store
+            .recall_archived_episodes(scope, "你昨晚22点20分\n不是说想吃蛋糕吗？", 99, 3, &aliases)
+            .unwrap();
+        assert_eq!(recalled.len(), 2);
+        assert!(recalled[0].summary.contains("黑森林蛋糕"));
+        assert!(recalled[1].summary.contains("代吃蛋糕"));
+
+        // 2) 高频虚词（闲聊/吐槽）与机器人别名不应误召回无关水贴胶囊
+        let noisy = store
+            .recall_archived_episodes(scope, "小星今天又在闲聊吐槽大家了", 99, 3, &aliases)
+            .unwrap();
+        assert!(noisy.is_empty());
+
+        // 3) 跨行标点短句（\n 分隔）能通过 summary 兜底召回
+        let multiline = store
+            .recall_archived_episodes(scope, "昨晚的事\n黑森林？", 99, 3, &aliases)
+            .unwrap();
+        assert_eq!(multiline.len(), 1);
+        assert!(multiline[0].summary.contains("黑森林蛋糕"));
+    }
 }

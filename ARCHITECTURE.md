@@ -22,9 +22,11 @@ src/
 │   ├── ingress*.rs         # 入站防抖合并、媒体/语音预登记、引用消息回溯
 │   ├── air_gate.rs         # System 1 读空气、昼夜预算软停机、体力槽与同行 Bot 避让
 │   ├── reply_stage.rs      # 主脑推理、并发保护、超时软提示与分段发送
-│   ├── memory_worker.rs    # 异步热窗裁剪折胶囊、批量长期记忆与关系图谱提炼
-│   ├── memory_guard.rs     # 跨实体归属防串台校验（防同行 Bot / 他人特征误写入）
-│   └── owner_cmd.rs        # OWNER_QQ 专属命令（/sleep, /wake, /status, /stats, /graph）
+│   ├── memory_worker.rs    # 异步批量长期记忆与关系图谱提炼（增量更新 + 护栏落盘）
+│   ├── episode_worker.rs   # 热窗整块溢出阶段胶囊折叠（防抖与碎片合并）
+│   ├── deep_distill.rs     # 旗舰模型离线溯源深度重炼（/deep_distill）
+│   ├── memory_guard.rs     # 跨实体归属防串台校验（外号互斥、正文冒认清洗、模板抄袭拦截）
+│   └── owner_cmd.rs        # OWNER_QQ 专属命令（/sleep, /wake, /status, /stats, /graph, /deep_distill）
 ├── formatter/              # 反八股过滤、书面破折号自然化、分段拆句、长文合并转发折叠
 ├── web_search/             # Serper + AnySearch + Tavily 搜证与 SSRF 安全网页抓取
 ├── video/                  # B 站/QQ 短视频解析、Omni 视觉/音频听辨与临时上传管理
@@ -39,13 +41,13 @@ src/
 为了在长上下文群聊里维持高 Prefix Cache 命中率，系统严格将 Prompt 按“变化频率从低到高”分层排布（且严禁在高层注入动态时间戳）：
 
 1. **Layer 0（跨群全局静态底座）**：角色设定（`prompts/*_persona.md`）、群发言规范（`prompts/group_speaking_rules.md`）及工具使用约束。所有群共享完全一致的字节前缀。
-2. **Layer 1（分群低频冻结层）**：
-   - `Layer 1a`：长期人物档案摘要 + 活跃期阶段记忆胶囊（仅在后台提炼或满窗折叠时刷新）；
-   - `Layer 1b`：可选的 Bot 自身历史发言（默认关闭以防止口癖自我强化）。
+2. **Layer 1（分群低频冻结层，1a/1b 解耦刷新）**：
+   - `Layer 1a`：长期人物档案摘要 + 核心群梗（普通后台提炼后延后到空闲 `>= 1200s`（隐式）或 `3500s`（显式 1h）再合并刷新，绝不被热窗裁切顺带击穿）；
+   - `Layer 1b`：活跃期分块 Append-Only 阶段记忆胶囊（默认 `EPISODE_MIN_KEEP=12`）与可选 Bot 历史自述（默认关闭防口癖自我强化）。
 3. **Layer 2（分块 Append-Only 对话热窗）**：
-   - 群聊默认 `GROUP_WINDOW_MIN=30` → `GROUP_WINDOW_MAX=85`，私聊默认 `16` → `28`；
+   - 群聊默认 `GROUP_WINDOW_MIN=30` → `GROUP_WINDOW_MAX=120`，私聊默认 `16` → `28`；
    - 窗口未满前**只做尾部追加，绝不逐条弹出头部**，确保连续数十轮共享同一前缀；
-   - 到达上限时一次性整块裁去最老部分并异步折叠成 1 条阶段记忆胶囊压入 Layer 1a。
+   - 到达上限时一次性整块裁去最老部分并异步折叠成 1 条阶段记忆胶囊压入 Layer 1b。
 4. **Layer 3（当前轮动态注入尾段）**：当前时间、发言人卡片、1 跳/2 跳 Ego Graph 关系提示、关键词命中笔记与待查看媒体标签（`#M1`、`#I1` 等）。
 
 支持三种缓存模式（`CACHE_MODE`）：

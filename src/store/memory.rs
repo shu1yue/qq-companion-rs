@@ -1,4 +1,6 @@
-use super::memory_match::{merge_csv_tokens, truncate_profile_summary};
+use super::memory_match::{
+    find_near_duplicate_note_row, merge_csv_tokens, truncate_profile_summary,
+};
 use super::{Store, StoreError};
 use crate::util::{lock_unpoisoned, truncate_chars};
 use rusqlite::{params, OptionalExtension, TransactionBehavior};
@@ -43,19 +45,19 @@ pub struct MemoryDistillState {
 
 impl Store {
     /// 按「会话作用域 + QQ号」写入或原地合并更新群友人物档案（永久存储，严格物理隔离）。
-    pub fn upsert_memory_profile(
-        &self,
-        scope: &str,
-        user_id: &str,
-        display_name: &str,
-        aliases: &str,
-        summary: &str,
-        now_ts: i64,
-    ) -> Result<bool, StoreError> {
-        let clean_uid = user_id.trim();
-        let clean_name = display_name.trim();
-        let clean_summary = summary.trim();
-        if clean_uid.is_empty() || (clean_summary.is_empty() && aliases.trim().is_empty()) {
+    pub fn upsert_memory_profile(&self, scope: &str, user_id: &str, display_name: &str, aliases: &str, summary: &str, now_ts: i64) -> Result<bool, StoreError> {
+        self.upsert_memory_profile_inner(scope, user_id, display_name, aliases, summary, now_ts, false)
+    }
+
+    /// 以全量清洗后的外号集合覆盖写入档案（供蒸馏护栏清除历史残留脏外号）。
+    pub fn upsert_memory_profile_replacing_aliases(&self, scope: &str, user_id: &str, display_name: &str, sanitized_aliases: &str, summary: &str, now_ts: i64) -> Result<bool, StoreError> {
+        self.upsert_memory_profile_inner(scope, user_id, display_name, sanitized_aliases, summary, now_ts, true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn upsert_memory_profile_inner(&self, scope: &str, user_id: &str, display_name: &str, aliases: &str, summary: &str, now_ts: i64, replace_aliases: bool) -> Result<bool, StoreError> {
+        let (clean_uid, clean_name, clean_summary) = (user_id.trim(), display_name.trim(), summary.trim());
+        if clean_uid.is_empty() || (!replace_aliases && clean_summary.is_empty() && aliases.trim().is_empty()) {
             return Ok(false);
         }
         let conn = lock_unpoisoned(&self.conn);
@@ -66,47 +68,26 @@ impl Store {
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()?;
-
-        let (final_name, final_aliases, final_summary) =
-            if let Some((old_name, old_aliases, old_summary)) = existing {
-                let name = if clean_name.is_empty() {
-                    old_name.clone()
-                } else {
-                    clean_name.to_string()
-                };
-                let merged_aliases = merge_csv_tokens(&old_aliases, aliases);
-                let merged_summary = if clean_summary.is_empty() {
-                    old_summary.clone()
-                } else {
-                    truncate_profile_summary(clean_summary, 220)
-                };
-                if name == old_name
-                    && merged_aliases == old_aliases
-                    && merged_summary == old_summary
-                {
-                    return Ok(false);
-                }
-                (name, merged_aliases, merged_summary)
-            } else {
-                (
-                    if clean_name.is_empty() {
-                        clean_uid.to_string()
-                    } else {
-                        clean_name.to_string()
-                    },
-                    merge_csv_tokens("", aliases),
-                    truncate_profile_summary(clean_summary, 220),
-                )
-            };
-
+        let (final_name, final_aliases, final_summary) = if let Some((old_name, old_aliases, old_summary)) = existing {
+            let name = if clean_name.is_empty() { old_name.clone() } else { clean_name.to_string() };
+            let merged_aliases = if replace_aliases { merge_csv_tokens("", aliases) } else { merge_csv_tokens(&old_aliases, aliases) };
+            let merged_summary = if clean_summary.is_empty() { old_summary.clone() } else { truncate_profile_summary(clean_summary, 220) };
+            if name == old_name && merged_aliases == old_aliases && merged_summary == old_summary {
+                return Ok(false);
+            }
+            (name, merged_aliases, merged_summary)
+        } else {
+            if clean_summary.is_empty() && aliases.trim().is_empty() {
+                return Ok(false);
+            }
+            (if clean_name.is_empty() { clean_uid.to_string() } else { clean_name.to_string() }, merge_csv_tokens("", aliases), truncate_profile_summary(clean_summary, 220))
+        };
         conn.execute(
             "INSERT INTO memory_profiles (scope, user_id, display_name, aliases, summary, updated_ts)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)
              ON CONFLICT(scope, user_id) DO UPDATE SET
-               display_name = excluded.display_name,
-               aliases = excluded.aliases,
-               summary = excluded.summary,
-               updated_ts = excluded.updated_ts",
+               display_name = excluded.display_name, aliases = excluded.aliases,
+               summary = excluded.summary, updated_ts = excluded.updated_ts",
             params![scope, clean_uid, final_name, final_aliases, final_summary, now_ts],
         )?;
         Ok(true)
@@ -145,13 +126,25 @@ impl Store {
         let clamped_imp = importance.clamp(1, 5);
         let bounded_content = truncate_chars(clean_content, 260);
         let conn = lock_unpoisoned(&self.conn);
-        let existing: Option<(String, String, i64)> = conn
+        let mut target_key = clean_key.to_string();
+        let mut existing: Option<(String, String, i64)> = conn
             .query_row(
                 "SELECT content, keywords, importance FROM memory_notes WHERE scope = ?1 AND topic_key = ?2",
-                params![scope, clean_key],
+                params![scope, &target_key],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()?;
+        if existing.is_none() {
+            if let Some((old_key, old_content, old_kw, old_imp)) =
+                find_near_duplicate_note_row(&conn, scope, clean_key, &bounded_content)?
+            {
+                if bounded_content.chars().count() <= old_content.chars().count() {
+                    return Ok((false, old_imp));
+                }
+                target_key = old_key;
+                existing = Some((old_content, old_kw, old_imp));
+            }
+        }
         let (final_kw, final_imp) = if let Some((old_content, old_kw, old_imp)) = existing {
             let merged_kw = merge_csv_tokens(&old_kw, keywords);
             let eff_imp = old_imp.max(clamped_imp);
@@ -170,9 +163,23 @@ impl Store {
                keywords = excluded.keywords,
                importance = MAX(memory_notes.importance, excluded.importance),
                updated_ts = excluded.updated_ts",
-            params![scope, clean_key, bounded_content, final_kw, final_imp, now_ts],
+            params![scope, &target_key, bounded_content, final_kw, final_imp, now_ts],
         )?;
         Ok((true, final_imp))
+    }
+
+    /// 供深度重炼/去重合并清理指定作用域下的冗余或错误笔记键。
+    pub fn delete_memory_note(&self, scope: &str, topic_key: &str) -> Result<bool, StoreError> {
+        let clean_key = topic_key.trim();
+        if clean_key.is_empty() {
+            return Ok(false);
+        }
+        let conn = lock_unpoisoned(&self.conn);
+        let affected = conn.execute(
+            "DELETE FROM memory_notes WHERE scope = ?1 AND topic_key = ?2",
+            params![scope, clean_key],
+        )?;
+        Ok(affected > 0)
     }
 
     pub fn get_profile_aliases(
@@ -292,11 +299,13 @@ impl Store {
     ) -> Result<Vec<(String, i64, String)>, StoreError> {
         let conn = lock_unpoisoned(&self.conn);
         let mut stmt = conn.prepare(
-            "SELECT topic_key, importance, content
-             FROM memory_notes
-             WHERE scope = ?1
-             ORDER BY topic_key ASC
-             LIMIT ?2",
+            "SELECT topic_key, importance, content FROM (
+                SELECT topic_key, importance, content
+                FROM memory_notes
+                WHERE scope = ?1
+                ORDER BY CASE WHEN importance >= 5 THEN 0 ELSE 1 END, updated_ts DESC
+                LIMIT ?2
+             ) ORDER BY topic_key ASC",
         )?;
         let rows = stmt.query_map(params![scope, limit.max(1) as i64], |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, String>(2)?))

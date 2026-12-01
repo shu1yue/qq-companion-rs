@@ -1,6 +1,7 @@
 mod air_gate;
 mod context_stage;
 mod debounce;
+mod deep_distill;
 mod dispatch;
 mod episode_worker;
 mod heuristics;
@@ -372,7 +373,7 @@ impl BridgeService {
         let (stable_idle_gate, stable_age_gate) = if self.cfg.cache_mode == CacheMode::Explicit1h {
             (3500, 14_400)
         } else {
-            (600, 10_800)
+            (1200, 14_400)
         };
         let (seen_version, refresh_stable, refresh_episodes, prev) = {
             let mut cache = lock_unpoisoned(&self.frozen_layer1);
@@ -384,7 +385,7 @@ impl BridgeService {
                     || (entry.stable_dirty && (idle_secs >= stable_idle_gate || age_secs >= stable_age_gate));
                 let need_episodes = !entry.initialized
                     || entry.episodes_force_refresh
-                    || (entry.episodes_dirty && idle_secs >= 600);
+                    || (entry.episodes_dirty && idle_secs >= 1200);
                 if !need_stable && !need_episodes {
                     entry.last_chat_ts = now_ts;
                     let stable = (!entry.stable_block.is_empty()).then(|| entry.stable_block.clone());

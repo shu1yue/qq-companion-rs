@@ -406,7 +406,7 @@ impl BridgeService {
         }
     }
 
-    /// 分块热窗整块裁切联动：持久化 `window_start_id` -> 触发溢出段胶囊折叠 -> 合并刷新 Layer 1 记忆快照！
+    /// 分块热窗整块裁切联动：持久化 `window_start_id` -> 仅标脏 Layer 1b 胶囊/自述（绝不击穿 Layer 1a 稳态前缀缓存）-> 触发溢出段胶囊折叠！
     pub(super) fn handle_group_window_trim(
         &self,
         gid: &str,
@@ -419,8 +419,12 @@ impl BridgeService {
                 .store
                 .update_window_start_id(&scope, trim_ev.new_window_start_id, now_ts);
         }
-        // 合并失效：热窗刚发生整块裁切，同步标脏 Layer 1 让下一轮一次性把档案/胶囊/窗口外自述跟新热窗一起刷新！
-        self.mark_static_memory_dirty(&scope, true);
+        // Layer 1a/1b 解耦保护：热窗裁切仅影响窗口外自述与阶段胶囊（Layer 1b），绝不顺带强刷 Layer 1a 档案前缀缓存！
+        // 若即将触发溢出胶囊折叠，则把 Layer 1b 刷新延后到折叠落盘时一次性完成，避免裁切前+落盘后双重击穿前缀缓存。
+        let will_fold = self.cfg.enable_long_term_memory && trim_ev.trimmed_upper_id > 0;
+        if !will_fold {
+            self.mark_episodes_dirty(&scope);
+        }
         info!(
             group_id = gid,
             trimmed = trim_ev.trimmed_count,
@@ -428,7 +432,7 @@ impl BridgeService {
             trimmed_upper_id = trim_ev.trimmed_upper_id,
             "群聊热窗触顶整块裁切，已持久化新窗口起点并触发溢出胶囊折叠"
         );
-        if self.cfg.enable_long_term_memory && trim_ev.trimmed_upper_id > 0 {
+        if will_fold {
             self.spawn_overflow_episode_fold(scope, Some(gid.to_string()), trim_ev.trimmed_upper_id);
         }
     }

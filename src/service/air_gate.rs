@@ -1,5 +1,6 @@
 use super::debounce::PendingJevEntry;
 use super::heuristics::{attach_thread_markers, build_media_label};
+use super::memory_guard::is_peer_bot_focused_text;
 use super::{BridgeService, DispatchedBatch};
 use crate::jev::JevVerdict;
 use crate::models::{NormalizedMessage, TriggerKind};
@@ -313,13 +314,7 @@ impl BridgeService {
                         step_ts,
                     )
                 } else {
-                    self.decide_ambient_air(
-                        &msg,
-                        &verdict,
-                        entry.eligible_for_random,
-                        ctx,
-                        step_ts,
-                    )
+                    self.decide_ambient_air(&msg, &verdict, &combined_eval_base, &peer_bot_names, entry.eligible_for_random, ctx, step_ts)
                 };
                 match picked {
                     Some(t) => t,
@@ -478,10 +473,13 @@ impl BridgeService {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn decide_ambient_air(
         &self,
         msg: &NormalizedMessage,
         verdict: &JevVerdict,
+        combined_eval_base: &str,
+        peer_bot_names: &[String],
         eligible_for_random: bool,
         ctx: &AirGateContext,
         step_ts: i64,
@@ -517,7 +515,8 @@ impl BridgeService {
             && verdict.prob_closing < 0.45
         {
             let base_hook = if verdict.provider == "google" { 0.66 } else { 0.65 };
-            if verdict.prob_open_hook >= base_hook + ctx.recent_reply_penalty {
+            let peer_topic_penalty = if is_peer_bot_focused_text(combined_eval_base, &self.cfg.bot_aliases, peer_bot_names) { 0.16 } else { 0.0 };
+            if verdict.prob_open_hook >= base_hook + ctx.recent_reply_penalty + peer_topic_penalty {
                 let _ = self.store.update_state(&msg.dedup_key, "jev_funny_chime_hit", None, step_ts);
                 return Some(TriggerKind::GroupRandom);
             }

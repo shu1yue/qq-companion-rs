@@ -1,4 +1,43 @@
-use crate::util::truncate_chars;
+/// 按上限截断文本并避开在 ASCII 英文单词/数字中间腰斩（例如 `Mod` 不会截成 `Mo`），
+/// 若预算尾段附近存在干净标点边界，优先回退到标点处收口。
+fn truncate_chars_clean_boundary(s: &str, max_chars: usize) -> String {
+    let trimmed = s.trim();
+    if max_chars == 0 || trimmed.chars().count() <= max_chars {
+        return trimmed.to_string();
+    }
+    let chars: Vec<char> = trimmed.chars().collect();
+    let mut end = max_chars.min(chars.len());
+    // 若刚好切在 ASCII 字母/数字中间，向前回退到完整单词之前（最多回退 16 字符防误删过长）
+    if end < chars.len()
+        && chars[end].is_ascii_alphanumeric()
+        && chars[end.saturating_sub(1)].is_ascii_alphanumeric()
+    {
+        let mut back = end;
+        let floor = end.saturating_sub(16);
+        while back > floor && chars[back - 1].is_ascii_alphanumeric() {
+            back -= 1;
+        }
+        if back > floor {
+            end = back;
+        }
+    }
+    // 若尾段 18 字符内存在分句标点（且至少保留 65% 预算），优先在标点处干净收尾
+    let min_keep = (max_chars * 65) / 100;
+    let search_floor = end.saturating_sub(18).max(min_keep);
+    for idx in (search_floor..end).rev() {
+        if matches!(chars[idx], '；' | ';' | '。' | '，' | ',') {
+            end = idx;
+            break;
+        }
+    }
+    chars[..end]
+        .iter()
+        .collect::<String>()
+        .trim_end_matches(|c: char| {
+            c.is_whitespace() || matches!(c, '。' | '；' | ';' | '，' | ',' | '|' | '、' | '(' | '（')
+        })
+        .to_string()
+}
 
 /// 220 字智能截断并保底保留末尾的 `相处印象` / `相处：` / `印象：` 段落
 pub fn truncate_profile_summary(summary: &str, max_chars: usize) -> String {
@@ -14,7 +53,7 @@ pub fn truncate_profile_summary(summary: &str, max_chars: usize) -> String {
         let tail = trimmed[byte_idx..].trim();
         let tail_chars = tail.chars().count();
         if tail_chars >= max_chars {
-            return truncate_chars(tail, max_chars);
+            return truncate_chars_clean_boundary(tail, max_chars);
         }
         let head_raw = trimmed[..byte_idx].trim_end_matches(|c: char| {
             c.is_whitespace() || matches!(c, '。' | '；' | ';' | '，' | ',' | '|' | '、')
@@ -28,10 +67,104 @@ pub fn truncate_profile_summary(summary: &str, max_chars: usize) -> String {
         if head_budget == 0 {
             return tail.to_string();
         }
-        let clipped_head = truncate_chars(head_raw, head_budget);
-        return format!("{clipped_head}{sep}{tail}");
+        let clipped_head = truncate_chars_clean_boundary(head_raw, head_budget);
+        return if clipped_head.is_empty() {
+            tail.to_string()
+        } else {
+            format!("{clipped_head}{sep}{tail}")
+        };
     }
-    truncate_chars(trimmed, max_chars)
+    truncate_chars_clean_boundary(trimmed, max_chars)
+}
+
+/// 归一化笔记 `topic_key` 核心主题词（剥离前导分类前缀如 `黑话:`/`科普:` 与尾随括号英文副标如 `(Cthulhu Tales)`），
+/// 用于拦截同一话题因换分类前缀或乱配括号副标造成的重复裂变建条。
+pub(super) fn normalize_note_topic_core(key: &str) -> String {
+    let mut s = key.trim();
+    if let Some(pos) = s.find([':', '：']) {
+        let prefix = s[..pos].trim();
+        let rest = s[pos + s[pos..].chars().next().map_or(1, char::len_utf8)..].trim();
+        if !prefix.is_empty() && prefix.chars().count() <= 4 && !rest.is_empty() {
+            s = rest;
+        }
+    }
+    let mut core = s.to_string();
+    for (open, close) in [('(', ')'), ('（', '）'), ('[', ']'), ('【', '】')] {
+        if let Some(without_close) = core.strip_suffix(close) {
+            if let Some(start) = without_close.rfind(open) {
+                let left = without_close[..start].trim();
+                if !left.is_empty() {
+                    core = left.to_string();
+                }
+            }
+        }
+    }
+    core.chars()
+        .filter(|c| c.is_alphanumeric() || ('\u{4e00}'..='\u{9fff}').contains(c))
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+pub(super) fn find_near_duplicate_note_row(
+    conn: &rusqlite::Connection,
+    scope: &str,
+    candidate_topic_key: &str,
+    bounded_content: &str,
+) -> Result<Option<(String, String, String, i64)>, super::StoreError> {
+    let cand_core = normalize_note_topic_core(candidate_topic_key);
+    let mut stmt = conn.prepare(
+        "SELECT topic_key, content, keywords, importance FROM memory_notes WHERE scope = ?1 ORDER BY updated_ts DESC LIMIT 200",
+    )?;
+    let rows = stmt.query_map(rusqlite::params![scope], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, i64>(3)?,
+        ))
+    })?;
+    for row in rows {
+        let rec = row?;
+        let topic_collides =
+            cand_core.chars().count() >= 2 && normalize_note_topic_core(&rec.0) == cand_core;
+        if topic_collides || is_near_duplicate_note_content(bounded_content, &rec.1) {
+            return Ok(Some(rec));
+        }
+    }
+    Ok(None)
+}
+
+pub(super) fn is_near_duplicate_note_content(cand: &str, existing: &str) -> bool {
+    let norm = |s: &str| -> String {
+        s.chars()
+            .filter(|c| c.is_alphanumeric() || ('\u{4e00}'..='\u{9fff}').contains(c))
+            .flat_map(char::to_lowercase)
+            .collect()
+    };
+    let a = norm(cand);
+    let b = norm(existing);
+    let len_a = a.chars().count();
+    let len_b = b.chars().count();
+    if len_a < 24 || len_b < 24 {
+        return false;
+    }
+    if a.starts_with(&b) || b.starts_with(&a) {
+        return true;
+    }
+    let bigrams = |s: &str| -> std::collections::HashSet<(char, char)> {
+        let cs: Vec<char> = s.chars().collect();
+        cs.windows(2).map(|w| (w[0], w[1])).collect()
+    };
+    let ba = bigrams(&a);
+    let bb = bigrams(&b);
+    let min_len = ba.len().min(bb.len());
+    if min_len < 20 {
+        return false;
+    }
+    let shared = ba.intersection(&bb).count();
+    let union = ba.len() + bb.len() - shared;
+    let jaccard = if union > 0 { shared as f64 / union as f64 } else { 0.0 };
+    shared >= 20 && jaccard >= 0.65
 }
 
 pub(super) fn build_bot_aliases_lower(bot_aliases: &[String]) -> Vec<String> {
@@ -268,12 +401,12 @@ pub fn format_existing_profiles_for_distill_with_speakers(
             sections.push(p_lines.join("\n"));
         }
     }
-    if let Ok(catalog) = store.list_note_catalog_asc(scope, 150) {
+    if let Ok(catalog) = store.list_note_catalog_asc(scope, 240) {
         if !catalog.is_empty() {
             let n_lines: Vec<String> = catalog
                 .into_iter()
                 .map(|(topic_key, imp, content)| {
-                    let preview: String = content.chars().take(60).collect();
+                    let preview: String = content.chars().take(48).collect();
                     format!("- [重要度{imp}] topic_key=\"{topic_key}\" | {preview}")
                 })
                 .collect();
