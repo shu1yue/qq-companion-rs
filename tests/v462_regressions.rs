@@ -3164,6 +3164,141 @@ async fn test_v111_audit_state_cache_quota_media_and_memory_fixes() {
     assert!(main_req.to_string().contains("网络加载失败"));
 }
 
+/// v1.1.2 端到端回归：
+/// 1) 群友 A 发的静态图触发 GroupRandom 回复后，25 分钟后群友 B 复读完全相同的图片（相同 SHA-256）
+///    命中 6h 冷却零门禁/零主脑调用跳过（`group_random_duplicate_image_skip`）；
+/// 2) 同一张图显式 `@Bot` 时仍照常回复不受随机图冷却影响；
+/// 3) 门禁拒评 `[WORTH_COMMENT: NO]` 的静态图 10 分钟后复读命中 1h 冷却零门禁调用跳过；
+/// 4) `distill_memories` 系统提示词包含当前本地日期锚点 `YYYY-MM-DD` 与紧凑 `topic_key` 约束。
+#[tokio::test]
+async fn test_v112_duplicate_random_image_cooldown_and_distill_date_anchor() {
+    let tmp = TempDir::new().unwrap();
+    let meme_a_url = common::spawn_mock_png_server_variant("/meme_a.png", b"meme_a_v112").await;
+    let meme_b_url = common::spawn_mock_png_server_variant("/meme_b.png", b"meme_b_v112").await;
+    let jev_url = common::spawn_static_jev_systemone(0.10, 0.10, 0.10, 0.85).await;
+
+    let priv_vcp = MockVcpState::new("私聊正常");
+    let grp_vcp = MockVcpState::new("这张梗图笑死我了");
+    let priv_url = spawn_mock_vcp(priv_vcp).await;
+    let grp_url = spawn_mock_vcp(grp_vcp.clone()).await;
+
+    let mut cfg = make_test_config(&tmp, priv_url, grp_url);
+    cfg.vcp_group_agent = "qwen4-max".to_string();
+    cfg.vcp_group_casual_agent = "qwen4-max".to_string();
+    cfg.vcp_vision_agent = "qwen3.7-flash".to_string();
+    cfg.jev_endpoint = jev_url;
+    cfg.jev_api_key = "sk-test-jev".to_string();
+    cfg.enable_image = true;
+    cfg.enable_dynamic_sleep = false;
+    cfg.enable_long_term_memory = true;
+    cfg.group_debounce_ms = 50;
+    cfg.user_cooldown_seconds = 0;
+    cfg.random_reply_cooldown_seconds = 0;
+    cfg.random_reply_rate = 1.0;
+
+    let fake_now = Arc::new(AtomicI64::new(1_796_200_000));
+    let clock = fake_now.clone();
+    let store = Store::open(&cfg.data_dir, cfg.timezone_offset_hours).unwrap();
+    let svc = BridgeService::new(cfg.clone(), store.clone())
+        .unwrap()
+        .with_test_hooks(
+            Arc::new(move || clock.load(Ordering::SeqCst)),
+            Arc::new(|_| Some(0.01)),
+            Duration::from_millis(500),
+        );
+    let addr = spawn_bridge(svc).await;
+    let mut ws = connect_test_ws(addr, &cfg.onebot_token, 9609).await;
+
+    grp_vcp.enqueue_reply("[WORTH_COMMENT: YES]");
+    grp_vcp.enqueue_reply("这张梗图确实太抽象了");
+    ws.send_event(json!({
+        "post_type": "message", "message_type": "group", "group_id": 70001,
+        "message_id": "v112_meme_a_1", "user_id": 20001, "time": fake_now.load(Ordering::SeqCst),
+        "sender": { "card": "阿甲" },
+        "message": [{ "type": "image", "data": { "file": "a1.png", "url": meme_a_url, "sub_type": 0 } }]
+    }));
+    let r1 = ws.recv_outbound().await;
+    assert!(r1.to_string().contains("抽象"));
+    assert_eq!(grp_vcp.call_count(), 2);
+
+    fake_now.fetch_add(1500, Ordering::SeqCst);
+    ws.send_event(json!({
+        "post_type": "message", "message_type": "group", "group_id": 70001,
+        "message_id": "v112_meme_a_2", "user_id": 20002, "time": fake_now.load(Ordering::SeqCst),
+        "sender": { "card": "阿乙" },
+        "message": [{ "type": "image", "data": { "file": "a2.png", "url": meme_a_url, "sub_type": 0 } }]
+    }));
+    tokio::time::sleep(Duration::from_millis(280)).await;
+    assert_eq!(grp_vcp.call_count(), 2);
+    assert_eq!(
+        store.get_ledger_state("group:70001:msg:v112_meme_a_2").unwrap(),
+        Some(("no_reply".to_string(), Some("group_random_duplicate_image_skip".to_string())))
+    );
+
+    fake_now.fetch_add(10, Ordering::SeqCst);
+    grp_vcp.enqueue_reply("喊我看那肯定再夸一句");
+    ws.send_event(json!({
+        "post_type": "message", "message_type": "group", "group_id": 70001,
+        "message_id": "v112_meme_a_at", "user_id": 20002, "time": fake_now.load(Ordering::SeqCst),
+        "sender": { "card": "阿乙" },
+        "message": [
+            { "type": "at", "data": { "qq": "10001" } },
+            { "type": "image", "data": { "file": "a3.png", "url": meme_a_url, "sub_type": 0 } }
+        ]
+    }));
+    let r_at = ws.recv_outbound().await;
+    assert!(r_at.to_string().contains("再夸一句"));
+    assert_eq!(grp_vcp.call_count(), 3);
+
+    fake_now.fetch_add(120, Ordering::SeqCst);
+    grp_vcp.enqueue_reply("[WORTH_COMMENT: NO]");
+    ws.send_event(json!({
+        "post_type": "message", "message_type": "group", "group_id": 70001,
+        "message_id": "v112_meme_b_1", "user_id": 20001, "time": fake_now.load(Ordering::SeqCst),
+        "sender": { "card": "阿甲" },
+        "message": [{ "type": "image", "data": { "file": "b1.png", "url": meme_b_url, "sub_type": 0 } }]
+    }));
+    tokio::time::sleep(Duration::from_millis(280)).await;
+    assert_eq!(grp_vcp.call_count(), 4);
+
+    fake_now.fetch_add(600, Ordering::SeqCst);
+    ws.send_event(json!({
+        "post_type": "message", "message_type": "group", "group_id": 70001,
+        "message_id": "v112_meme_b_2", "user_id": 20002, "time": fake_now.load(Ordering::SeqCst),
+        "sender": { "card": "阿乙" },
+        "message": [{ "type": "image", "data": { "file": "b2.png", "url": meme_b_url, "sub_type": 0 } }]
+    }));
+    tokio::time::sleep(Duration::from_millis(280)).await;
+    assert_eq!(grp_vcp.call_count(), 4);
+    assert_eq!(
+        store.get_ledger_state("group:70001:msg:v112_meme_b_2").unwrap(),
+        Some(("no_reply".to_string(), Some("group_random_duplicate_image_skip".to_string())))
+    );
+
+    let prompts = qq_companion_rs::prompts::PromptLoader::new(
+        cfg.private_persona_file.clone(),
+        cfg.group_persona_file.clone(),
+        cfg.group_rules_file.clone(),
+    );
+    let vcp_client = qq_companion_rs::vcp::VcpClient::new(cfg.clone(), prompts).unwrap();
+    grp_vcp.enqueue_reply(r#"{"profiles":[],"notes":[],"relations":[]}"#);
+    let _ = vcp_client
+        .distill_memories(Scene::Group, "group_70001", "", "阿甲(QQ:20001): 明年池子抽啥", false)
+        .await
+        .unwrap();
+    let distill_req = grp_vcp.last_request().unwrap();
+    let sys_txt = distill_req["messages"][0]["content"].as_str().unwrap_or("");
+    let expected_year = chrono::Utc::now()
+        .with_timezone(&qq_companion_rs::util::local_fixed_offset(cfg.timezone_offset_hours))
+        .format("%Y-%m-%d")
+        .to_string();
+    assert!(
+        sys_txt.contains(&format!("当前本地日期：{expected_year}"))
+            && sys_txt.contains("不超过 12 字且最多含 1 个冒号"),
+        "distill_memories 提示词必须注入当日日期锚点与紧凑 topic_key 约束: {sys_txt}"
+    );
+}
+
 
 
 

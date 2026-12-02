@@ -7,6 +7,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
 const MAX_TRACKED_BOT_MSG_IDS: usize = 64;
+const MAX_TRACKED_RANDOM_IMG_HASHES: usize = 64;
 
 #[derive(Debug, Clone)]
 pub struct BufferedGroupEntry {
@@ -47,6 +48,7 @@ pub(super) struct GroupFollowUpState {
     pub(super) max_turns: usize,
     pub(super) last_partner_id: String,
     pub(super) bot_message_ids: VecDeque<String>,
+    pub(super) recent_random_img_hashes: HashMap<String, i64>,
 }
 
 #[derive(Clone)]

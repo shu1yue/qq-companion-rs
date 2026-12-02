@@ -121,6 +121,22 @@ pub async fn spawn_mock_png_server(path: &str) -> String {
     format!("http://{addr}{path}")
 }
 
+/// 启动提供带不同尾标字节的合法 PNG 测试图片服务（用于区分两张不同截图的 SHA-256 指纹）
+#[allow(dead_code)]
+pub async fn spawn_mock_png_server_variant(path: &str, tag: &'static [u8]) -> String {
+    let mut bytes = MINI_PNG.to_vec();
+    bytes.extend_from_slice(tag);
+    let app = Router::new().route(
+        path,
+        get(move || {
+            let body = bytes.clone();
+            async move { ([(header::CONTENT_TYPE, "image/png")], body) }
+        }),
+    );
+    let addr = spawn_http_router(app).await;
+    format!("http://{addr}{path}")
+}
+
 /// 构造阿里云百炼 SystemOne 四维读空气标准响应体
 pub fn jev_systemone_response(p_bot: f64, p_peer: f64, p_close: f64, p_hook: f64) -> Value {
     json!({

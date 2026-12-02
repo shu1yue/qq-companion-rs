@@ -5,6 +5,9 @@ use crate::store::RecalledMemorySplit;
 use crate::vcp::{is_dashscope_backend, SemanticRouteHint};
 use tracing::{info, warn};
 
+pub(super) const RANDOM_IMAGE_REPLIED_COOLDOWN_SECS: i64 = 6 * 3600;
+pub(super) const RANDOM_IMAGE_REJECTED_COOLDOWN_SECS: i64 = 3600;
+
 pub(super) struct JevIntentOutcome {
     pub(super) route_hint: Option<SemanticRouteHint>,
     pub(super) wants_voice: bool,
@@ -280,6 +283,73 @@ impl BridgeService {
         }
     }
 
+    /// 群聊 `GroupRandom` 纯图复读 SHA-256 指纹冷却：同一张静态图在近期已主动回复(6h)或被门禁拒评(1h)后，
+    /// 再次纯图复读直接零开销跳过，不重复烧门禁与主脑；显式 `@` / 追问 / 带新文案配图不受影响。
+    pub(super) fn should_skip_duplicate_random_image(
+        &self,
+        msg: &NormalizedMessage,
+        trigger: TriggerKind,
+        effective_text: &str,
+        resolved_images: &[ResolvedImage],
+        now_ts: i64,
+    ) -> bool {
+        if msg.scene != Scene::Group
+            || trigger != TriggerKind::GroupRandom
+            || !effective_text.trim().is_empty()
+            || resolved_images.is_empty()
+        {
+            return false;
+        }
+        let Some(gid) = msg.group_id.as_deref() else {
+            return false;
+        };
+        let hashes: Vec<&str> = resolved_images
+            .iter()
+            .filter(|img| !img.is_sticker && !img.sha256.is_empty())
+            .map(|img| img.sha256.as_str())
+            .collect();
+        if !self.buffer.is_random_image_in_cooldown(gid, &hashes, now_ts) {
+            return false;
+        }
+        info!(
+            msg_id = %msg.platform_message_id,
+            group_id = gid,
+            images = hashes.len(),
+            "群友复读近期已处理过的相同图片，跳过重复主动看图"
+        );
+        let _ = self.store.update_state(
+            &msg.dedup_key,
+            "no_reply",
+            Some("group_random_duplicate_image_skip"),
+            now_ts,
+        );
+        true
+    }
+
+    pub(super) fn mark_group_random_images_cooldown(
+        &self,
+        msg: &NormalizedMessage,
+        resolved_images: &[ResolvedImage],
+        ttl_secs: i64,
+        now_ts: i64,
+    ) {
+        if msg.scene != Scene::Group || resolved_images.is_empty() {
+            return;
+        }
+        let Some(gid) = msg.group_id.as_deref() else {
+            return;
+        };
+        let hashes: Vec<&str> = resolved_images
+            .iter()
+            .filter(|img| !img.is_sticker && !img.sha256.is_empty())
+            .map(|img| img.sha256.as_str())
+            .collect();
+        if !hashes.is_empty() {
+            self.buffer
+                .mark_random_images_cooldown(gid, &hashes, ttl_secs, now_ts);
+        }
+    }
+
     /// 视觉 Flash 低成本前置晒图门禁（在 `reserve_dispatch_quota` 之前执行）：
     /// 拦截水图时仅记入 `relay_*` Token，不白扣 `group_model_calls` / `global_model_calls` / 随机体力。
     pub(super) async fn run_flash_photo_gate_pre_quota(
@@ -298,6 +368,12 @@ impl BridgeService {
                 let ts = self.now_ts();
                 let _ = self.store.record_relay_usage(&usage, ts);
                 if !worth {
+                    self.mark_group_random_images_cooldown(
+                        msg,
+                        resolved_images,
+                        RANDOM_IMAGE_REJECTED_COOLDOWN_SECS,
+                        ts,
+                    );
                     info!(
                         msg_id = %msg.platform_message_id,
                         relay_in = usage.relay_input_tokens,

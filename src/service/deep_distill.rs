@@ -1,11 +1,13 @@
 use super::memory_guard::{
     is_blocked_note_fields, is_blocked_profile_fields, is_cross_user_summary_bleed,
     is_invalid_alias_note, record_accepted_profile_in_place, sanitize_combined_aliases,
-    sanitize_distilled_topic_key, scrub_cross_user_alias_claims_in_summary,
+    sanitize_distilled_topic_key, scrub_cross_user_alias_claims_in_summary, split_alias_tokens,
+    NoteAliasGuard,
 };
 use super::memory_worker::{is_allowed_profile_uid, InflightScopeGuard};
 use super::BridgeService;
 use crate::models::Scene;
+use crate::store::{MemoryNoteRecord, MemoryProfileRecord};
 use crate::util::local_fixed_offset;
 use chrono::TimeZone;
 use std::collections::HashSet;
@@ -97,7 +99,7 @@ impl BridgeService {
         };
         let _ = self.store.record_distill_usage(&usage, now_ts);
         let (p_upd, n_upd, n_del) =
-            self.apply_deep_redistill_batch(scope, batch, &profiles, now_ts);
+            self.apply_deep_redistill_batch(scope, batch, &profiles, &notes, now_ts);
         if p_upd > 0 || n_upd > 0 || n_del > 0 {
             self.mark_static_memory_dirty(scope, true);
         }
@@ -121,7 +123,8 @@ impl BridgeService {
         &self,
         scope: &str,
         batch: crate::vcp::DeepRedistillBatch,
-        profiles: &[crate::store::MemoryProfileRecord],
+        profiles: &[MemoryProfileRecord],
+        existing_notes: &[MemoryNoteRecord],
         now_ts: i64,
     ) -> (usize, usize, usize) {
         let dyn_peer_names = self.resolve_dyn_peer_names(scope);
@@ -136,6 +139,12 @@ impl BridgeService {
             {
                 continue;
             }
+            let note_guard = collect_note_alias_guard(
+                uid,
+                &p.display_name,
+                &live_profiles,
+                existing_notes,
+            );
             let safe_aliases = sanitize_combined_aliases(
                 "",
                 &p.aliases,
@@ -144,6 +153,7 @@ impl BridgeService {
                 &live_profiles,
                 &self.cfg.bot_aliases,
                 &dyn_peer_names,
+                &note_guard,
             );
             let clean_summary = scrub_cross_user_alias_claims_in_summary(
                 &p.summary,
@@ -152,6 +162,7 @@ impl BridgeService {
                 &live_profiles,
                 &self.cfg.bot_aliases,
                 &dyn_peer_names,
+                &note_guard.claimed_by_others,
             );
             if clean_summary.is_empty() {
                 continue;
@@ -276,4 +287,62 @@ impl BridgeService {
         }
         sections.join("\n\n")
     }
+}
+
+/// 跨表反查 `memory_notes` 中 `称呼:<外号>` 的明确归属：
+/// - `claimed_by_others`：明确归属其他群友的外号（拦截其写入或滞留到当前群友档案）；
+/// - `owned_by_self`：明确归属当前群友的外号（允许真主人从被误贴的旧档案中正常认领回来）。
+pub(super) fn collect_note_alias_guard(
+    target_uid: &str,
+    own_display_name: &str,
+    existing_profiles: &[MemoryProfileRecord],
+    existing_notes: &[MemoryNoteRecord],
+) -> NoteAliasGuard {
+    let mut own_cues: Vec<String> = Vec::new();
+    if !target_uid.trim().is_empty() {
+        own_cues.push(target_uid.trim().to_ascii_lowercase());
+    }
+    let own_dn = own_display_name.trim().to_ascii_lowercase();
+    if own_dn.chars().count() >= 2 {
+        own_cues.push(own_dn);
+    }
+    let mut other_cues: Vec<String> = Vec::new();
+    for p in existing_profiles {
+        let is_self = p.user_id == target_uid;
+        let dst = if is_self { &mut own_cues } else { &mut other_cues };
+        let dn = p.display_name.trim().to_ascii_lowercase();
+        if dn.chars().count() >= 2 {
+            dst.push(dn);
+        }
+        if !is_self {
+            for tok in split_alias_tokens(&p.aliases) {
+                let low = tok.to_ascii_lowercase();
+                if (!low.is_ascii() && low.chars().count() >= 2) || low.chars().count() >= 4 {
+                    dst.push(low);
+                }
+            }
+        }
+    }
+    let mut guard = NoteAliasGuard::default();
+    for note in existing_notes {
+        let Some(term) = note
+            .topic_key
+            .trim()
+            .strip_prefix("称呼:")
+            .or_else(|| note.topic_key.trim().strip_prefix("称呼："))
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+        else {
+            continue;
+        };
+        let content_low = note.content.to_ascii_lowercase();
+        let mentions_self = own_cues.iter().any(|c| content_low.contains(c));
+        let mentions_other = other_cues.iter().any(|c| content_low.contains(c));
+        if mentions_other && !mentions_self {
+            guard.claimed_by_others.push(term.to_ascii_lowercase());
+        } else if mentions_self && !mentions_other {
+            guard.owned_by_self.push(term.to_ascii_lowercase());
+        }
+    }
+    guard
 }

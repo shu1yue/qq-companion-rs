@@ -19,6 +19,12 @@ const PEER_BOT_INTERACTION_VERBS: &[&str] = &[
 const MAX_ALIASES_PER_USER: usize = 6;
 const MAX_ALIAS_CHARS: usize = 6;
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct NoteAliasGuard {
+    pub(super) claimed_by_others: Vec<String>,
+    pub(super) owned_by_self: Vec<String>,
+}
+
 pub(super) fn is_blocked_profile_fields(display_name: &str, aliases: &str, summary: &str) -> bool {
     contains_pii(display_name)
         || contains_pii(aliases)
@@ -111,7 +117,7 @@ pub(super) fn is_invalid_alias_note(
         || peer_bot_names
             .iter()
             .any(|n| !n.trim().is_empty() && lower_content.contains(&n.trim().to_ascii_lowercase())))
-        && ["ai", "机器人", "模型", "bot", "同行"]
+        && ["ai", "机器人", "模型", "bot", "同行", "戏称", "音译", "谐音"]
             .iter()
             .any(|k| lower_content.contains(k));
     if content_mentions_peer_bot {
@@ -275,6 +281,7 @@ pub(super) fn strip_conflicting_aliases(
     existing_profiles: &[MemoryProfileRecord],
     bot_aliases: &[String],
     peer_bot_names: &[String],
+    note_guard: &NoteAliasGuard,
 ) -> String {
     let mut own_names: HashSet<String> = HashSet::new();
     let own_dn = own_display_name.trim().to_ascii_lowercase();
@@ -296,7 +303,10 @@ pub(super) fn strip_conflicting_aliases(
             others_display_names.insert(dn);
         }
         for tok in split_alias_tokens(&p.aliases) {
-            others_aliases.push(tok.to_ascii_lowercase());
+            let low = tok.to_ascii_lowercase();
+            if !note_guard.owned_by_self.iter().any(|own| own == &low) {
+                others_aliases.push(low);
+            }
         }
     }
     for tok in PEER_BOT_RESERVED_ALIASES
@@ -305,7 +315,11 @@ pub(super) fn strip_conflicting_aliases(
     {
         others_aliases.push(tok.to_ascii_lowercase());
     }
-    for tok in bot_aliases.iter().chain(peer_bot_names.iter()) {
+    for tok in bot_aliases
+        .iter()
+        .chain(peer_bot_names.iter())
+        .chain(note_guard.claimed_by_others.iter())
+    {
         let lower = tok.trim().to_ascii_lowercase();
         if !lower.is_empty() {
             others_aliases.push(lower);
@@ -336,6 +350,7 @@ pub(super) fn strip_conflicting_aliases(
 }
 
 /// 合并历史旧外号与本次新外号后统一过护栏清洗，确保旧版本残留的同行 Bot 脏外号、泛称、长句或与群昵称重复词在更新时被彻底清除。
+#[allow(clippy::too_many_arguments)]
 pub(super) fn sanitize_combined_aliases(
     old_aliases: &str,
     new_aliases: &str,
@@ -344,6 +359,7 @@ pub(super) fn sanitize_combined_aliases(
     existing_profiles: &[MemoryProfileRecord],
     bot_aliases: &[String],
     peer_bot_names: &[String],
+    note_guard: &NoteAliasGuard,
 ) -> String {
     let combined = match (old_aliases.trim().is_empty(), new_aliases.trim().is_empty()) {
         (true, true) => String::new(),
@@ -358,6 +374,7 @@ pub(super) fn sanitize_combined_aliases(
         existing_profiles,
         bot_aliases,
         peer_bot_names,
+        note_guard,
     )
 }
 
@@ -369,6 +386,7 @@ pub(super) fn scrub_cross_user_alias_claims_in_summary(
     existing_profiles: &[MemoryProfileRecord],
     bot_aliases: &[String],
     peer_bot_names: &[String],
+    extra_forbidden: &[String],
 ) -> String {
     let trimmed = summary.trim();
     if trimmed.is_empty() {
@@ -410,7 +428,11 @@ pub(super) fn scrub_cross_user_alias_claims_in_summary(
     {
         push_tok(tok);
     }
-    for tok in bot_aliases.iter().chain(peer_bot_names.iter()) {
+    for tok in bot_aliases
+        .iter()
+        .chain(peer_bot_names.iter())
+        .chain(extra_forbidden.iter())
+    {
         push_tok(tok);
     }
     if forbidden_tokens.is_empty() {
@@ -623,6 +645,7 @@ mod tests {
                 updated_ts: 0,
             },
         ];
+        let empty_guard = NoteAliasGuard::default();
         assert_eq!(
             strip_conflicting_aliases(
                 "阿强、老周、周哥、陈先生、PeerBot、好姐妹",
@@ -630,12 +653,21 @@ mod tests {
                 "阿强本尊",
                 &existing,
                 &bot_aliases,
-                &peer_names
+                &peer_names,
+                &empty_guard,
             ),
             "阿强"
         );
         assert_eq!(
-            strip_conflicting_aliases("老周、周总", "200001", "小周", &existing, &bot_aliases, &peer_names),
+            strip_conflicting_aliases(
+                "老周、周总",
+                "200001",
+                "小周",
+                &existing,
+                &bot_aliases,
+                &peer_names,
+                &empty_guard,
+            ),
             "老周、周总"
         );
     }
@@ -670,7 +702,8 @@ mod tests {
                 "阿明",
                 &existing,
                 &bot_aliases,
-                &peer_names
+                &peer_names,
+                &NoteAliasGuard::default(),
             ),
             "明明"
         );
@@ -706,6 +739,7 @@ mod tests {
             &existing,
             &bot_aliases,
             &peer_names,
+            &[],
         );
         assert!(
             !scrubbed_sum.contains("强哥")
@@ -729,6 +763,7 @@ mod tests {
             &existing,
             &bot_aliases,
             &peer_names,
+            &[],
         );
         assert!(
             clean.contains("硬核策略游戏玩家")
@@ -747,6 +782,7 @@ mod tests {
             &existing,
             &bot_aliases,
             &peer_names,
+            &NoteAliasGuard::default(),
         );
         assert_eq!(safe_aliases, "亮哥、亮子、老亮、小亮、大亮、亮总");
 
@@ -769,5 +805,112 @@ mod tests {
         assert!(!is_peer_bot_focused_text("g胖夏促又打折了", &bot_aliases, &peer_names));
         assert!(!is_peer_bot_focused_text("这把彻底g了", &bot_aliases, &peer_names));
         assert!(!is_peer_bot_focused_text("我的g盘空间快满了", &bot_aliases, &peer_names));
+    }
+
+    #[test]
+    fn v112_cross_table_alias_guard_peer_translit_block_and_episode_meta_strip() {
+        let bot_aliases = vec!["小星".into(), "星澜".into()];
+        let peer_names = vec!["grok".into(), "PeerBot".into()];
+        let profiles = vec![
+            MemoryProfileRecord {
+                scope: "group_1".into(),
+                user_id: "20001".into(),
+                display_name: "阿哲".into(),
+                aliases: "哲哥、博士".into(),
+                summary: String::new(),
+                updated_ts: 0,
+            },
+            MemoryProfileRecord {
+                scope: "group_1".into(),
+                user_id: "20002".into(),
+                display_name: "阿明".into(),
+                aliases: "明明、哲大爷".into(),
+                summary: String::new(),
+                updated_ts: 0,
+            },
+        ];
+        let notes = vec![crate::store::MemoryNoteRecord {
+            scope: "group_1".into(),
+            topic_key: "称呼:哲大爷".into(),
+            content: "群友对阿哲的戏称或阿哲自称".into(),
+            keywords: "哲大爷,阿哲".into(),
+            importance: 4,
+            updated_ts: 0,
+        }];
+        let guard_for_other = super::super::deep_distill::collect_note_alias_guard(
+            "20002",
+            "阿明",
+            &profiles,
+            &notes,
+        );
+        assert_eq!(guard_for_other.claimed_by_others, vec!["哲大爷".to_string()]);
+        assert_eq!(
+            sanitize_combined_aliases(
+                "明明、哲大爷",
+                "老明",
+                "20002",
+                "阿明",
+                &profiles,
+                &bot_aliases,
+                &peer_names,
+                &guard_for_other,
+            ),
+            "明明、老明"
+        );
+        let guard_for_owner = super::super::deep_distill::collect_note_alias_guard(
+            "20001",
+            "阿哲",
+            &profiles,
+            &notes,
+        );
+        assert_eq!(guard_for_owner.owned_by_self, vec!["哲大爷".to_string()]);
+        assert_eq!(
+            sanitize_combined_aliases(
+                "博士",
+                "哲大爷",
+                "20001",
+                "阿哲",
+                &profiles,
+                &bot_aliases,
+                &peer_names,
+                &guard_for_owner,
+            ),
+            "博士、哲大爷"
+        );
+
+        assert!(is_invalid_alias_note(
+            "称呼:皮尔宝",
+            "群友对PeerBot的戏称，音译自某视频梗",
+            &peer_names
+        ));
+
+        assert_eq!(
+            super::super::episode_worker::sanitize_episode_summary(
+                "群友讨论新卡池抽卡规划，未涉及其他模型言论。",
+                "小星"
+            ),
+            "群友讨论新卡池抽卡规划。"
+        );
+        assert_eq!(
+            super::super::episode_worker::sanitize_episode_summary(
+                "大家聊了冬季零食，小星未发言。",
+                "小星"
+            ),
+            "大家聊了冬季零食。"
+        );
+        assert_eq!(
+            super::super::episode_worker::sanitize_episode_summary(
+                "大家聊了机箱散热（小星全程未发言）。",
+                "小星"
+            ),
+            "大家聊了机箱散热。"
+        );
+        assert_eq!(
+            super::super::episode_worker::sanitize_episode_summary(
+                "阿明问小星为什么没发言，小星(我)解释刚才在摸鱼。",
+                "小星"
+            ),
+            "阿明问小星为什么没发言，小星解释刚才在摸鱼。"
+        );
     }
 }

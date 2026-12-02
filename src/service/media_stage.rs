@@ -346,6 +346,15 @@ impl BridgeService {
         resolved_images: &[ResolvedImage],
         now_ts: i64,
     ) -> Option<Option<SemanticRouteHint>> {
+        if self.should_skip_duplicate_random_image(
+            msg,
+            trigger,
+            effective_text,
+            resolved_images,
+            now_ts,
+        ) {
+            return None;
+        }
         let is_target_dashscope = self.is_target_dashscope_for(msg.scene);
         let has_google_mm = self.jev.as_ref().is_some_and(|j| j.supports_multimodal());
         if !((is_target_dashscope || has_google_mm)
@@ -411,6 +420,13 @@ impl BridgeService {
                     "Google Jev 原生多模态晒图门禁判定完成"
                 );
                 if !worth {
+                    let ts = self.now_ts();
+                    self.mark_group_random_images_cooldown(
+                        msg,
+                        resolved_images,
+                        super::context_stage::RANDOM_IMAGE_REJECTED_COOLDOWN_SECS,
+                        ts,
+                    );
                     let reason = if value_risk_veto {
                         "google_jev_photo_value_risk_skip"
                     } else {
@@ -418,7 +434,7 @@ impl BridgeService {
                     };
                     let _ = self
                         .store
-                        .update_state(&msg.dedup_key, "no_reply", Some(reason), self.now_ts());
+                        .update_state(&msg.dedup_key, "no_reply", Some(reason), ts);
                     return None;
                 }
                 Some(Some(SemanticRouteHint {

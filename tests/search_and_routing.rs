@@ -390,7 +390,8 @@ async fn test_v28_full_qwen4_max_casual_thinking_and_text_at_peer_guard() {
 
 #[tokio::test]
 async fn test_v30_google_gemini_decision_multimodal_and_bailian_fallback() {
-    let pic_url = spawn_mock_png_server("/rumor.png").await;
+    let pic_url = spawn_mock_png_server("/sticker_s1.png").await;
+    let rumor_pic_url = common::spawn_mock_png_server_variant("/rumor.png", b"v30_rumor").await;
 
     // Mock Google Decisions API (checks x-proxy-secret & multimodal input)
     let google_fail = Arc::new(AtomicBool::new(false));
@@ -562,7 +563,7 @@ async fn test_v30_google_gemini_decision_multimodal_and_bailian_fallback() {
         "post_type": "message", "message_type": "group", "group_id": 70001,
         "message_id": "v30_pic_rumor", "user_id": 20002, "time": fake_now.load(Ordering::SeqCst),
         "sender": { "card": "小赵" },
-        "message": [{ "type": "image", "data": { "file": "r1.png", "url": pic_url, "sub_type": 0 } }]
+        "message": [{ "type": "image", "data": { "file": "r1.png", "url": rumor_pic_url, "sub_type": 0 } }]
     }));
     let _ = ws.recv_outbound().await;
     let reqs = grp_vcp.all_requests();

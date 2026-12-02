@@ -19,7 +19,7 @@
 但“AI 辅助编写”绝不等于“能跑就行的草台代码”。为了让一个 AI 深度参与的 Rust 工程保持长期可维护与生产级稳定，本项目从早期就设立了极其严格的自动化工程门禁：
 
 - **硬性架构红线门禁（[`scripts/check_arch.sh`](scripts/check_arch.sh)）**：CI 强制校验 76 个 Rust 模块单文件生产代码 `<= 600` 行、单函数 `<= 160` 行；禁止裸 `reqwest::Client`（统一经由带 SSRF 防护与响应体上限的 `SafeHttpClient`）；禁止无界 `.text()/.bytes()`、禁止 `todo!()` 与 `.lock().unwrap()`。
-- **零警告静态检查与 120 项全链路回归测试**：`cargo clippy --all-targets -- -D warnings` 零警告；`tests/` 下 12,000+ 行 Mock 端到端集成测试覆盖 OneBot 协议、KV Prefix Cache 冻结边界、读空气概率门禁、并发防抢麦、记忆串台防护与离线深度重炼、视频/语音多模态工具与故障降级。
+- **零警告静态检查与 122 项全链路回归测试**：`cargo clippy --all-targets -- -D warnings` 零警告；`tests/` 下 12,000+ 行 Mock 端到端集成测试覆盖 OneBot 协议、KV Prefix Cache 冻结边界、读空气概率门禁、并发防抢麦、记忆串台防护与离线深度重炼、视频/语音多模态工具与故障降级。
 - **真实 2C2G 小主机生产实测数据**：
   - 全天高活跃实测常驻内存峰值 **~89 MB**（`0 B` Swap），单二进制轻量部署；
   - 旗舰大模型长群聊上下文 **KV Prefix Cache 命中率 56%+（单轮 62%+，连聊 75%～89%）**；

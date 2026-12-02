@@ -5,6 +5,7 @@ use crate::formatter::{
     extract_spoken_tts_text, extract_voice_directive, sanitize_and_format_reply,
     strip_tts_expression_tags,
 };
+use crate::media::ResolvedImage;
 use crate::models::{FormattedReply, NormalizedMessage, Scene, TriggerKind, VcpResult, VcpUsage};
 use crate::store::ReservedQuotaGuard;
 use crate::vcp::VcpCallError;
@@ -159,7 +160,7 @@ impl BridgeService {
         trigger: TriggerKind,
         batch: &DispatchedBatch,
         effective_text: &str,
-        has_resolved_images: bool,
+        resolved_images: &[ResolvedImage],
         consumed_img_ids: &[String],
         jev_wants_voice: bool,
         vcp_ok: VcpResult,
@@ -182,6 +183,14 @@ impl BridgeService {
             &self.cfg.banned_cliches,
         ) {
             FormattedReply::Silent => {
+                if trigger == TriggerKind::GroupRandom && !resolved_images.is_empty() {
+                    self.mark_group_random_images_cooldown(
+                        msg,
+                        resolved_images,
+                        super::context_stage::RANDOM_IMAGE_REJECTED_COOLDOWN_SECS,
+                        done_ts,
+                    );
+                }
                 self.close_followup_and_record_silent(
                     msg,
                     trigger,
@@ -266,7 +275,7 @@ impl BridgeService {
                     trigger,
                     batch,
                     effective_text,
-                    has_resolved_images,
+                    resolved_images,
                     raw_segments,
                     explicit_voice_req,
                     model_wants_voice,
@@ -327,7 +336,7 @@ impl BridgeService {
         trigger: TriggerKind,
         batch: &DispatchedBatch,
         effective_text: &str,
-        has_resolved_images: bool,
+        resolved_images: &[ResolvedImage],
         raw_segments: Vec<String>,
         explicit_voice_req: bool,
         model_wants_voice: bool,
@@ -428,7 +437,7 @@ impl BridgeService {
                     trigger,
                     batch,
                     effective_text,
-                    has_resolved_images,
+                    resolved_images,
                     &segments,
                     &vcp_ok,
                     outcome == super::dispatch::DispatchOutcome::SentInterruptedBySleep,
@@ -446,7 +455,7 @@ impl BridgeService {
         trigger: TriggerKind,
         batch: &DispatchedBatch,
         effective_text: &str,
-        has_resolved_images: bool,
+        resolved_images: &[ResolvedImage],
         segments: &[String],
         vcp_ok: &VcpResult,
         interrupted_by_sleep: bool,
@@ -462,10 +471,18 @@ impl BridgeService {
                 msg.text.as_str()
             };
             let user_turn_summary =
-                build_buffer_label(raw_for_history, has_resolved_images, false);
+                build_buffer_label(raw_for_history, !resolved_images.is_empty(), false);
             let _ = self
                 .store
                 .append_private_exchange(&scope, &user_turn_summary, &joined, done_ts);
+        }
+        if trigger == TriggerKind::GroupRandom && !resolved_images.is_empty() {
+            self.mark_group_random_images_cooldown(
+                msg,
+                resolved_images,
+                super::context_stage::RANDOM_IMAGE_REPLIED_COOLDOWN_SECS,
+                done_ts,
+            );
         }
         if batch.is_peer_bot {
             if let Some(gid) = msg.group_id.as_deref() {

@@ -248,7 +248,7 @@ impl BridgeService {
             trigger,
             batch,
             &effective_text_owned,
-            !final_images.is_empty(),
+            final_images,
             final_consumed,
             jev_intent.wants_voice,
             vcp_ok,

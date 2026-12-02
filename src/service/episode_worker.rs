@@ -291,15 +291,126 @@ impl BridgeService {
     }
 }
 
-/// 规范化阶段胶囊摘要：去除 `{bot_name}(我)` 这种第一人称括号混写，统一称呼 `{bot_name}`。
+/// 规范化阶段胶囊摘要：
+/// 1) 去除 `{bot_name}(我)` 第一人称括号混写，统一称呼 `{bot_name}`；
+/// 2) 剥离提示词泄漏的元注释分句（如“未涉及其他模型言论”“小星未发言”“无其他AI参与”）。
 pub(super) fn sanitize_episode_summary(summary: &str, bot_name: &str) -> String {
     let trimmed = summary.trim();
-    if trimmed.is_empty() || bot_name.trim().is_empty() {
-        return trimmed.to_string();
+    if trimmed.is_empty() {
+        return String::new();
     }
-    trimmed
-        .replace(&format!("{bot_name}(我)"), bot_name)
-        .replace(&format!("{bot_name}（我）"), bot_name)
+    let bot = bot_name.trim();
+    let mut text = if bot.is_empty() {
+        trimmed.to_string()
+    } else {
+        trimmed
+            .replace(&format!("{bot}(我)"), bot)
+            .replace(&format!("{bot}（我）"), bot)
+    };
+    text = strip_parenthetical_episode_meta(&text, bot);
+
+    let ends_with_period = text.trim_end().ends_with('。');
+    let mut clean_sentences: Vec<String> = Vec::new();
+    for raw_sent in text.split(['。', '；', ';']) {
+        let sent = raw_sent.trim();
+        if sent.is_empty() {
+            continue;
+        }
+        let clean_clauses: Vec<&str> = sent
+            .split(['，', ','])
+            .map(str::trim)
+            .filter(|c| !c.is_empty() && !is_episode_meta_comment_clause(c, bot))
+            .collect();
+        if !clean_clauses.is_empty() {
+            clean_sentences.push(clean_clauses.join("，"));
+        }
+    }
+    let mut out = clean_sentences.join("。");
+    if ends_with_period && !out.is_empty() && !out.ends_with(['。', '！', '？', '!', '?']) {
+        out.push('。');
+    }
+    out
+}
+
+fn strip_parenthetical_episode_meta(text: &str, bot_name: &str) -> String {
+    let mut s = text.to_string();
+    for (open, close) in [('（', '）'), ('(', ')')] {
+        let mut cursor = 0usize;
+        while let Some(rel_start) = s[cursor..].find(open) {
+            let start = cursor + rel_start;
+            let after_open = start + open.len_utf8();
+            let Some(rel_end) = s[after_open..].find(close) else {
+                break;
+            };
+            let end = after_open + rel_end;
+            let inner = &s[after_open..end];
+            if is_episode_meta_comment_clause(inner, bot_name) {
+                s.replace_range(start..end + close.len_utf8(), "");
+                cursor = start;
+            } else {
+                cursor = end + close.len_utf8();
+            }
+        }
+    }
+    s
+}
+
+fn is_episode_meta_comment_clause(clause: &str, bot_name: &str) -> bool {
+    let clean = clause
+        .trim()
+        .trim_matches(|c| matches!(c, '(' | ')' | '（' | '）' | ' ' | '，' | ',' | '。' | '；' | ';'))
+        .trim_start_matches(['且', '并', '而', '但'])
+        .trim();
+    if clean.is_empty() {
+        return false;
+    }
+    let low = clean.to_ascii_lowercase();
+    if clean.chars().count() <= 24
+        && [
+            "未涉及其他模型",
+            "未涉及其他ai",
+            "未涉及同行ai",
+            "未出现其他模型",
+            "未出现其他ai",
+            "无其他模型参与",
+            "无其他ai参与",
+        ]
+        .iter()
+        .any(|k| low.contains(k))
+    {
+        return true;
+    }
+    let bn = bot_name.trim().to_ascii_lowercase();
+    let bot_silent_tags = [
+        "全程未发言",
+        "本段未发言",
+        "期间未发言",
+        "未参与讨论",
+        "未参与此段讨论",
+        "未参与本段讨论",
+    ];
+    if bot_silent_tags.contains(&low.as_str()) {
+        return true;
+    }
+    if !bn.is_empty() {
+        if let Some(rest) = low.strip_prefix(&bn) {
+            let r = rest.trim();
+            return matches!(
+                r,
+                "未发言"
+                    | "全程未发言"
+                    | "本段未发言"
+                    | "期间未发言"
+                    | "未回复"
+                    | "未参与"
+                    | "未参与讨论"
+                    | "未参与此段讨论"
+                    | "未参与本段讨论"
+                    | "未插话"
+            );
+        }
+    }
+    false
 }
 
 /// 去重并净化阶段胶囊关键词：去重、剔除机器人自身与同行 Bot 别名及运维开发杂词；

@@ -1,6 +1,7 @@
 use crate::models::MediaAttachment;
 use crate::net::{read_bytes_limited, NetError, SafeHttpClient};
 use crate::ws::WsHub;
+use sha2::{Digest, Sha256};
 use std::time::Duration;
 use tracing::warn;
 
@@ -10,10 +11,24 @@ pub struct ResolvedImage {
     pub mime: &'static str,
     pub byte_len: usize,
     pub is_sticker: bool,
+    /// 图片规范 Base64 载荷的 SHA-256 十六进制指纹（用于群聊随机晒图复读去重冷却）。
+    pub sha256: String,
     /// 原始可访问图片 URL（仅驻留内存供 `reverse_image_search` 以图搜图调用，绝不写进提示词或日志防泄露 rkey）。
     pub source_url: Option<String>,
     /// 多图回溯时的简短来源标注（如 `18:26:31 阿明发`），用于帮模型区分 `[图#1]` / `[图#2]`。
     pub label: Option<String>,
+}
+
+fn sha256_hex_b64(b64: &str) -> String {
+    let mut hasher = Sha256::new();
+    if b64.bytes().any(|b| b.is_ascii_whitespace()) {
+        for chunk in b64.split_ascii_whitespace() {
+            hasher.update(chunk.as_bytes());
+        }
+    } else {
+        hasher.update(b64.as_bytes());
+    }
+    hex::encode(hasher.finalize())
 }
 
 /// 根据图片文件头魔数识别真实 MIME 类型（同时天然过滤掉 403/404 HTML 错误页）
@@ -117,11 +132,13 @@ fn decode_napcat_base64_image(
     }
     let head_bytes = base64_decode_prefix(&clean_b64[..prefix_aligned])?;
     let mime = sniff_image_mime(&head_bytes)?;
+    let sha256 = sha256_hex_b64(clean_b64);
     Some(ResolvedImage {
         data_uri: format!("data:{mime};base64,{clean_b64}"),
         mime,
         byte_len: approx_bytes,
         is_sticker,
+        sha256,
         source_url: None,
         label: None,
     })
@@ -158,11 +175,13 @@ async fn download_image_bytes(
 
     let mime = sniff_image_mime(&buf)?;
     let b64 = base64_encode(&buf);
+    let sha256 = sha256_hex_b64(&b64);
     Some(ResolvedImage {
         data_uri: format!("data:{mime};base64,{b64}"),
         mime,
         byte_len: buf.len(),
         is_sticker: false,
+        sha256,
         source_url: Some(url.to_string()),
         label: None,
     })

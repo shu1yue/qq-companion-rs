@@ -1,4 +1,4 @@
-use super::{GroupContextBuffer, MAX_TRACKED_BOT_MSG_IDS};
+use super::{GroupContextBuffer, MAX_TRACKED_BOT_MSG_IDS, MAX_TRACKED_RANDOM_IMG_HASHES};
 use crate::models::TriggerKind;
 use crate::util::lock_unpoisoned;
 
@@ -59,6 +59,59 @@ impl GroupContextBuffer {
         let mut guard = lock_unpoisoned(&self.followup);
         let st = guard.entry(group_id.to_string()).or_default();
         st.last_photo_scan_ts = now_ts;
+    }
+
+    pub fn is_random_image_in_cooldown(&self, group_id: &str, hashes: &[&str], now_ts: i64) -> bool {
+        let non_empty: Vec<&str> = hashes.iter().copied().filter(|h| !h.is_empty()).collect();
+        if non_empty.is_empty() {
+            return false;
+        }
+        let guard = lock_unpoisoned(&self.followup);
+        let Some(st) = guard.get(group_id) else {
+            return false;
+        };
+        non_empty.iter().all(|h| {
+            st.recent_random_img_hashes
+                .get(*h)
+                .is_some_and(|&until| now_ts < until)
+        })
+    }
+
+    pub fn mark_random_images_cooldown(
+        &self,
+        group_id: &str,
+        hashes: &[&str],
+        ttl_secs: i64,
+        now_ts: i64,
+    ) {
+        if ttl_secs <= 0 {
+            return;
+        }
+        let mut guard = lock_unpoisoned(&self.followup);
+        let st = guard.entry(group_id.to_string()).or_default();
+        st.recent_random_img_hashes.retain(|_, &mut until| until > now_ts);
+        let target_until = now_ts + ttl_secs;
+        for &h in hashes {
+            if h.is_empty() {
+                continue;
+            }
+            let entry = st.recent_random_img_hashes.entry(h.to_string()).or_insert(0);
+            if target_until > *entry {
+                *entry = target_until;
+            }
+        }
+        while st.recent_random_img_hashes.len() > MAX_TRACKED_RANDOM_IMG_HASHES {
+            if let Some(oldest_key) = st
+                .recent_random_img_hashes
+                .iter()
+                .min_by_key(|(_, &until)| until)
+                .map(|(k, _)| k.clone())
+            {
+                st.recent_random_img_hashes.remove(&oldest_key);
+            } else {
+                break;
+            }
+        }
     }
 
     pub fn mark_peer_bot_activity(&self, group_id: &str, now_ts: i64, yield_secs: i64) {

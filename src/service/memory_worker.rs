@@ -420,6 +420,7 @@ impl BridgeService {
         let mut static_changed = false;
 
         let mut existing_profiles = self.store.list_memory_profiles(scope).unwrap_or_default();
+        let existing_notes = self.store.list_memory_notes(scope).unwrap_or_default();
         let dyn_peer_names = self.resolve_dyn_peer_names(scope);
 
         let mut accepted_summaries: Vec<(String, String)> = Vec::new();
@@ -441,6 +442,12 @@ impl BridgeService {
                 .find(|ep| ep.user_id == uid)
                 .map(|ep| ep.aliases.as_str())
                 .unwrap_or("");
+            let note_guard = super::deep_distill::collect_note_alias_guard(
+                uid,
+                &p.display_name,
+                &existing_profiles,
+                &existing_notes,
+            );
             let safe_aliases = sanitize_combined_aliases(
                 old_aliases,
                 &p.aliases,
@@ -449,6 +456,7 @@ impl BridgeService {
                 &existing_profiles,
                 &self.cfg.bot_aliases,
                 &dyn_peer_names,
+                &note_guard,
             );
             let clean_summary = scrub_cross_user_alias_claims_in_summary(
                 &p.summary,
@@ -457,6 +465,7 @@ impl BridgeService {
                 &existing_profiles,
                 &self.cfg.bot_aliases,
                 &dyn_peer_names,
+                &note_guard.claimed_by_others,
             );
             match self.store.upsert_memory_profile_replacing_aliases(
                 scope,

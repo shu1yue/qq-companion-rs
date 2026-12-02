@@ -129,6 +129,7 @@ async fn test_multimodal_native_vision_and_voice_ptt() {
 #[tokio::test]
 async fn test_v21_proactive_real_photo_chime_and_sticker_block() {
     let pic_url = spawn_mock_png_server("/aram.png").await;
+    let pic_url_2 = common::spawn_mock_png_server_variant("/aram2.png", b"v21_img2").await;
     // 模拟 4 维 Jev Rubric 端点（用于激活 Jev 模式）
     let jev_url = spawn_static_jev_systemone(0.10, 0.22, 0.05, 0.78).await;
 
@@ -208,7 +209,7 @@ async fn test_v21_proactive_real_photo_chime_and_sticker_block() {
         "post_type": "message", "message_type": "group", "group_id": 70001,
         "message_id": "photo_chime_skip", "user_id": 20002, "time": fake_now.load(Ordering::SeqCst),
         "sender": { "card": "阿杰" },
-        "message": [{ "type": "image", "data": { "file": "aram2.png", "url": pic_url, "sub_type": 0 } }]
+        "message": [{ "type": "image", "data": { "file": "aram2.png", "url": pic_url_2, "sub_type": 0 } }]
     }));
     tokio::time::sleep(Duration::from_millis(80)).await;
     assert_eq!(
@@ -251,8 +252,9 @@ async fn test_v21_proactive_real_photo_chime_and_sticker_block() {
 #[tokio::test]
 async fn test_v25_dashscope_qwen_dual_core_native_multimodal() {
     let jev_url = spawn_static_jev_systemone(0.10, 0.15, 0.05, 0.85).await;
-    // 提供一张本地测试 PNG 供原生看图下载
+    // 提供本地测试 PNG 供原生看图下载（区分表情包与战绩截图两张不同图片的 SHA-256 指纹）
     let pic_url = spawn_mock_png_server("/pic.png").await;
+    let score_pic_url = common::spawn_mock_png_server_variant("/score.png", b"v25_score").await;
 
     let tmp = TempDir::new().unwrap();
     let priv_vcp = MockVcpState::new("私聊回复");
@@ -468,7 +470,7 @@ async fn test_v25_dashscope_qwen_dual_core_native_multimodal() {
         "post_type": "message", "message_type": "group", "group_id": 70001,
         "message_id": "qwen_rand_good_photo", "user_id": 20002, "time": fake_now.load(Ordering::SeqCst),
         "sender": { "card": "阿杰" },
-        "message": [{ "type": "image", "data": { "file": "score.png", "url": pic_url, "sub_type": 0 } }]
+        "message": [{ "type": "image", "data": { "file": "score.png", "url": score_pic_url, "sub_type": 0 } }]
     }));
     let _r4 = ws.recv_outbound().await;
     let all5 = grp_vcp.all_requests();
