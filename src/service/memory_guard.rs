@@ -9,6 +9,8 @@ pub(super) const PEER_BOT_RESERVED_ALIASES: &[&str] = &[
 pub(super) const SELF_BOT_RESERVED_ALIASES: &[&str] = &["小星", "星澜"];
 const GENERIC_NON_ALIAS_TERMS: &[&str] = &[
     "好姐妹", "姐妹", "兄弟", "哥们", "人类", "群友", "群主", "管理员", "机器人", "伙伴",
+    "冰箱", "冰箱贴", "周边", "壁纸", "手办", "显卡", "快递", "显示器", "电脑", "手机",
+    "耳机", "键盘", "鼠标", "椅子", "人体椅", "空调", "奶茶", "咖啡", "火锅", "蛋糕",
 ];
 const TRANSIENT_SUMMARY_PHRASES: &[&str] = &[
     "本次聊天", "本次对话", "今天刚刚", "刚在群里", "刚才在群里",
@@ -454,6 +456,8 @@ pub(super) fn scrub_cross_user_alias_claims_in_summary(
         _ => (trimmed, None),
     };
 
+    let other_cloned_clauses =
+        super::deep_distill::collect_other_profile_normalized_clauses(target_uid, existing_profiles);
     let mut kept_clauses: Vec<&str> = Vec::new();
     for raw_clause in head.split(['；', ';', '。']) {
         let clause = raw_clause.trim();
@@ -466,7 +470,11 @@ pub(super) fn scrub_cross_user_alias_claims_in_summary(
         let is_transient = TRANSIENT_SUMMARY_PHRASES.iter().any(|k| clause.contains(k));
         let is_peer_interaction =
             is_peer_bot_interaction_clause(&lower, bot_aliases, peer_bot_names);
-        if !hits_other && !is_transient && !is_peer_interaction {
+        let is_cloned_clause = {
+            let norm = normalize_summary_for_similarity(clause);
+            norm.chars().count() >= 8 && other_cloned_clauses.contains(&norm)
+        };
+        if !hits_other && !is_transient && !is_peer_interaction && !is_cloned_clause {
             kept_clauses.push(clause);
         }
     }
@@ -498,50 +506,9 @@ fn is_peer_bot_interaction_clause(
     mentions_peer && PEER_BOT_INTERACTION_VERBS.iter().any(|v| lower.contains(v))
 }
 
-/// 检测蒸馏模型是否把其他群友的档案简介整段套模板串写到了当前群友头上：
-/// 先剥离末尾通用“相处印象”段，再同时校验单向重合度与对称 Jaccard，防止正常共同爱好群友被误杀。
-pub(super) fn is_cross_user_summary_bleed(
-    candidate_summary: &str,
-    target_uid: &str,
-    existing_profiles: &[MemoryProfileRecord],
-    batch_accepted: &[(String, String)],
-) -> bool {
-    let cand_norm = normalize_summary_for_similarity(strip_impression_tail(candidate_summary));
-    if cand_norm.chars().count() < 24 {
-        return false;
-    }
-    let cand_bg = char_bigrams(&cand_norm);
-    if cand_bg.len() < 18 {
-        return false;
-    }
-    let matches_other = |other_uid: &str, other_summary: &str| -> bool {
-        if other_uid == target_uid {
-            return false;
-        }
-        let other_norm = normalize_summary_for_similarity(strip_impression_tail(other_summary));
-        if other_norm.chars().count() < 24 {
-            return false;
-        }
-        let other_bg = char_bigrams(&other_norm);
-        let min_len = cand_bg.len().min(other_bg.len());
-        if min_len < 18 {
-            return false;
-        }
-        let shared = cand_bg.intersection(&other_bg).count();
-        let union = cand_bg.len() + other_bg.len() - shared;
-        let containment = shared as f64 / min_len as f64;
-        let jaccard = if union > 0 { shared as f64 / union as f64 } else { 0.0 };
-        shared >= 18 && containment >= 0.62 && jaccard >= 0.42
-    };
-    existing_profiles
-        .iter()
-        .any(|p| matches_other(&p.user_id, &p.summary))
-        || batch_accepted
-            .iter()
-            .any(|(uid, sum)| matches_other(uid, sum))
-}
+pub(super) use super::deep_distill::is_cross_user_summary_bleed;
 
-fn strip_impression_tail(s: &str) -> &str {
+pub(super) fn strip_impression_tail(s: &str) -> &str {
     let anchor = s
         .rfind("相处印象")
         .or_else(|| s.rfind("相处："))
@@ -552,16 +519,11 @@ fn strip_impression_tail(s: &str) -> &str {
     }
 }
 
-fn normalize_summary_for_similarity(s: &str) -> String {
+pub(super) fn normalize_summary_for_similarity(s: &str) -> String {
     s.chars()
         .filter(|c| c.is_alphanumeric() || ('\u{4e00}'..='\u{9fff}').contains(c))
         .flat_map(char::to_lowercase)
         .collect()
-}
-
-fn char_bigrams(norm: &str) -> HashSet<(char, char)> {
-    let chars: Vec<char> = norm.chars().collect();
-    chars.windows(2).map(|w| (w[0], w[1])).collect()
 }
 
 fn alias_conflicts_with_other(cand_lower: &str, other_lower: &str) -> bool {
@@ -912,5 +874,59 @@ mod tests {
             ),
             "阿明问小星为什么没发言，小星解释刚才在摸鱼。"
         );
+    }
+
+    #[test]
+    fn v113_clause_level_short_bleed_strip_and_item_noun_alias_block() {
+        let bot_aliases = vec!["小星".into(), "星澜".into()];
+        let peer_names = vec!["grok".into(), "PeerBot".into()];
+        let existing = vec![MemoryProfileRecord {
+            scope: "group_1".into(),
+            user_id: "20005".into(),
+            display_name: "小陈".into(),
+            aliases: String::new(),
+            summary: "群友，手办玩家；自己住；桌面用正常壁纸，不涩；买过装甲核心6；相处印象：爱凑热闹接梗的熟人".into(),
+            updated_ts: 0,
+        }];
+        let scrubbed = scrub_cross_user_alias_claims_in_summary(
+            "人类群友，爱玩梗；已立项文字冒险游戏；桌面用正常壁纸不涩；相处印象：爱凑热闹接梗的熟人",
+            "20006",
+            "阿明",
+            &existing,
+            &bot_aliases,
+            &peer_names,
+            &[],
+        );
+        assert!(
+            !scrubbed.contains("壁纸")
+                && scrubbed.contains("人类群友，爱玩梗")
+                && scrubbed.contains("已立项文字冒险游戏")
+                && scrubbed.contains("相处印象：爱凑热闹接梗的熟人"),
+            "got: {scrubbed}"
+        );
+        let self_keep = scrub_cross_user_alias_claims_in_summary(
+            "群友，手办玩家；桌面用正常壁纸，不涩；相处印象：爱凑热闹接梗的熟人",
+            "20005",
+            "",
+            &existing,
+            &bot_aliases,
+            &peer_names,
+            &[],
+        );
+        assert!(self_keep.contains("桌面用正常壁纸，不涩"), "got: {self_keep}");
+
+        assert_eq!(
+            strip_conflicting_aliases(
+                "老林、林哥、冰箱、冰箱贴、手办、周边、壁纸",
+                "20007",
+                "阿林",
+                &existing,
+                &bot_aliases,
+                &peer_names,
+                &NoteAliasGuard::default(),
+            ),
+            "老林、林哥"
+        );
+        assert!(is_invalid_alias_note("称呼:冰箱", "群友讨论冰箱贴周边", &peer_names));
     }
 }
