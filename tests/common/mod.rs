@@ -140,7 +140,7 @@ pub async fn spawn_mock_png_server_variant(path: &str, tag: &'static [u8]) -> St
 /// 构造阿里云百炼 SystemOne 四维读空气标准响应体
 pub fn jev_systemone_response(p_bot: f64, p_peer: f64, p_close: f64, p_hook: f64) -> Value {
     json!({
-        "model": "decision-model-preview",
+        "model": "decision-model",
         "request_id": "jev-mock-1",
         "answers": {
             "talking_to_bot": {
@@ -361,7 +361,7 @@ pub fn make_test_config(tmp: &TempDir, priv_url: String, grp_url: String) -> Bri
         jev_endpoint:
             "https://trial.cn-beijing.maas.aliyuncs.com/compatible-mode/v1/systemone".to_string(),
         jev_api_key: String::new(),
-        jev_model: "decision-model-preview".to_string(),
+        jev_model: "decision-model".to_string(),
         jev_google_endpoint: String::new(),
         jev_google_proxy_secret: String::new(),
         jev_google_api_key: String::new(),

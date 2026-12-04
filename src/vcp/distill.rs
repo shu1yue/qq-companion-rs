@@ -113,17 +113,12 @@ impl VcpClient {
                 self.cfg.vcp_group_agent.as_str(),
             ),
         };
-        let distill_model = if !self.cfg.memory_distill_model.trim().is_empty() {
-            self.cfg.memory_distill_model.trim().to_string()
-        } else if is_dashscope_backend(base_url, fallback_model) {
-            if for_episode_fold {
-                "qwen3.7-flash".to_string()
-            } else {
-                "qwen3.7-plus".to_string()
-            }
-        } else {
-            fallback_model.to_string()
-        };
+        let distill_model = resolve_distill_model_name(
+            &self.cfg.memory_distill_model,
+            base_url,
+            fallback_model,
+            for_episode_fold,
+        );
         (base_url, api_key, distill_model)
     }
 
@@ -468,4 +463,50 @@ pub fn parse_folded_episode_json(raw: &str) -> Option<FoldedEpisodeBatch> {
         "热窗溢出阶段记忆胶囊 JSON 解析失败"
     );
     None
+}
+
+fn resolve_distill_model_name(
+    configured: &str,
+    base_url: &str,
+    fallback_model: &str,
+    for_episode_fold: bool,
+) -> String {
+    let trimmed = configured.trim();
+    if !trimmed.is_empty() {
+        trimmed.to_string()
+    } else if is_dashscope_backend(base_url, fallback_model) {
+        if for_episode_fold {
+            "qwen3.7-flash".to_string()
+        } else {
+            "qwen3.7-plus".to_string()
+        }
+    } else {
+        fallback_model.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_distill_model_name;
+
+    #[test]
+    fn dashscope_empty_distill_model_splits_plus_for_memory_and_flash_for_episode() {
+        let ds_url = "https://dashscope.aliyuncs.com/compatible-mode";
+        assert_eq!(
+            resolve_distill_model_name("", ds_url, "qwen4-max", false),
+            "qwen3.7-plus"
+        );
+        assert_eq!(
+            resolve_distill_model_name("   ", ds_url, "qwen4-max", true),
+            "qwen3.7-flash"
+        );
+        assert_eq!(
+            resolve_distill_model_name("qwen3.7-flash", ds_url, "qwen4-max", false),
+            "qwen3.7-flash"
+        );
+        assert_eq!(
+            resolve_distill_model_name("", "https://example.com/v1", "custom-model", false),
+            "custom-model"
+        );
+    }
 }

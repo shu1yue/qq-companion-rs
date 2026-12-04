@@ -254,7 +254,7 @@ async fn test_debounce_coalescing_and_peer_bot_isolation() {
     );
 }
 
-/// 6. 阿里云百炼 Jev (`decision-model-preview` SystemOne) 50ms 读空气引擎专项测试
+/// 6. 阿里云百炼 Jev (`decision-model` SystemOne) 50ms 读空气引擎专项测试
 #[tokio::test]
 async fn test_aliyun_jev_systemone_air_reading() {
     let jev_calls = Arc::new(AtomicI64::new(0));

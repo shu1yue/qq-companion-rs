@@ -191,8 +191,7 @@ impl BridgeConfig {
             vcp_vision_agent: opt_env("VCP_VISION_AGENT").unwrap_or_else(|| "qwen3.7-flash".into()),
             enable_long_term_memory: parse_bool("ENABLE_LONG_TERM_MEMORY", true)?,
             memory_distill_batch_size: parse_num("MEMORY_DISTILL_BATCH_SIZE", 100)?,
-            memory_distill_model: opt_env("MEMORY_DISTILL_MODEL")
-                .unwrap_or_else(|| "qwen3.7-flash".into()),
+            memory_distill_model: opt_env("MEMORY_DISTILL_MODEL").unwrap_or_default(),
             memory_distill_min_interval_secs: parse_num("MEMORY_DISTILL_MIN_INTERVAL_SECS", 1800)?,
             memory_max_recall_notes: parse_num("MEMORY_MAX_RECALL_NOTES", 4)?,
             group_window_min,
@@ -208,7 +207,7 @@ impl BridgeConfig {
                 "https://trial.cn-beijing.maas.aliyuncs.com/compatible-mode/v1/systemone".into()
             }),
             jev_api_key: opt_env("JEV_API_KEY").unwrap_or_default(),
-            jev_model: opt_env("JEV_MODEL").unwrap_or_else(|| "decision-model-preview".into()),
+            jev_model: opt_env("JEV_MODEL").unwrap_or_else(|| "decision-model".into()),
             jev_google_endpoint: opt_env("JEV_GOOGLE_ENDPOINT").unwrap_or_default(),
             jev_google_proxy_secret: opt_env("JEV_GOOGLE_PROXY_SECRET").unwrap_or_default(),
             jev_google_api_key: opt_env("JEV_GOOGLE_API_KEY").unwrap_or_default(),
@@ -310,5 +309,78 @@ impl BridgeConfig {
             .map(|s| s.trim())
             .filter(|s| !s.is_empty())
             .unwrap_or("小星")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::env;
+
+    struct EnvGuard(Vec<(&'static str, Option<String>)>);
+
+    impl EnvGuard {
+        fn new(keys: &[&'static str]) -> Self {
+            Self(keys.iter().map(|&k| (k, env::var(k).ok())).collect())
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            for (k, prev) in &self.0 {
+                match prev {
+                    Some(v) => env::set_var(k, v),
+                    None => env::remove_var(k),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn from_env_defaults_use_formal_jev_model_and_auto_split_distill() {
+        let _guard = EnvGuard::new(&[
+            "ONEBOT_TOKEN",
+            "BOT_QQ",
+            "OWNER_QQ",
+            "VCP_BASE_URL",
+            "VCP_API_KEY",
+            "VCP_PRIVATE_BASE_URL",
+            "VCP_GROUP_BASE_URL",
+            "VCP_PRIVATE_API_KEY",
+            "VCP_GROUP_API_KEY",
+            "JEV_ENDPOINT",
+            "JEV_MODEL",
+            "MEMORY_DISTILL_MODEL",
+        ]);
+        env::set_var("ONEBOT_TOKEN", "test-secret-token-123456");
+        env::set_var("BOT_QQ", "10001");
+        env::set_var("OWNER_QQ", "20002");
+        env::set_var(
+            "VCP_BASE_URL",
+            "https://dashscope.aliyuncs.com/compatible-mode",
+        );
+        env::set_var("VCP_API_KEY", "test-vcp-key");
+        for k in [
+            "VCP_PRIVATE_BASE_URL",
+            "VCP_GROUP_BASE_URL",
+            "VCP_PRIVATE_API_KEY",
+            "VCP_GROUP_API_KEY",
+            "JEV_ENDPOINT",
+            "JEV_MODEL",
+            "MEMORY_DISTILL_MODEL",
+        ] {
+            env::remove_var(k);
+        }
+
+        let cfg = BridgeConfig::from_env().expect("minimal env should parse");
+        assert!(
+            cfg.memory_distill_model.is_empty(),
+            "MEMORY_DISTILL_MODEL unset must default to empty so DashScope auto-splits plus/flash"
+        );
+        assert_eq!(cfg.jev_model, "decision-model");
+        assert_eq!(
+            cfg.jev_endpoint,
+            "https://trial.cn-beijing.maas.aliyuncs.com/compatible-mode/v1/systemone"
+        );
     }
 }
