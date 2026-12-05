@@ -29,6 +29,10 @@ impl BridgeService {
                 }
             }
             if !msg.mention_bot && !msg.name_matched && (!is_reply_to_bot || at_peer_bot) {
+                if let Some(gid) = msg.group_id.as_deref() {
+                    self.buffer
+                        .mark_sender_at_other(gid, &msg.sender_id, msg.timestamp.max(step_ts));
+                }
                 self.withdraw_pending_jev_for_other_at(msg, step_ts);
                 let reason = if is_reply_to_bot && at_peer_bot {
                     "reply_to_bot_but_at_peer_bot"
@@ -54,10 +58,15 @@ impl BridgeService {
                     .iter()
                     .any(|a| !a.is_empty() && a.eq_ignore_ascii_case(target_token));
                 if !is_all && !is_self_alias {
-                    self.withdraw_pending_jev_for_other_at(msg, step_ts);
                     if let Some(gid) = msg.group_id.as_deref() {
+                        self.buffer.mark_sender_at_other(
+                            gid,
+                            &msg.sender_id,
+                            msg.timestamp.max(step_ts),
+                        );
                         self.mark_peer_yield_if_text_at_peer(gid, msg, target_token, step_ts);
                     }
+                    self.withdraw_pending_jev_for_other_at(msg, step_ts);
                     let _ = self.store.update_state(
                         &msg.dedup_key,
                         "filtered",

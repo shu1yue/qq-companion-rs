@@ -3299,6 +3299,121 @@ async fn test_v112_duplicate_random_image_cooldown_and_distill_date_anchor() {
     );
 }
 
+/// v1.1.6 回归验收：
+/// 群友先发纯图触发 `GroupRandom` 随机看图，在主脑生成期间（在途）同发信人紧接着发出 `@同行Bot` 追问，
+/// 发送前避让复核必须静默弃发（绝不抢答同行 Bot 的提问）；而之后的新纯图不受过往 `@同行Bot` 误伤。
+#[tokio::test]
+async fn test_v116_presend_yield_when_sender_follows_photo_with_at_peer_bot() {
+    let tmp = TempDir::new().unwrap();
+    let img_a_url = common::spawn_mock_png_server_variant("/v116_a.png", b"IMG_V116_A").await;
+    let img_b_url = common::spawn_mock_png_server_variant("/v116_b.png", b"IMG_V116_B").await;
+    let jev_url = common::spawn_static_jev_systemone(0.10, 0.10, 0.10, 0.85).await;
+
+    let llm_calls = Arc::new(AtomicUsize::new(0));
+    let llm_calls_c = llm_calls.clone();
+    let grp_app = Router::new().route(
+        "/v1/chat/completions",
+        post(move |Json(body): Json<Value>| {
+            let calls = llm_calls_c.clone();
+            async move {
+                let model = body["model"].as_str().unwrap_or("");
+                if model == "vision-flash-agent" {
+                    return Json(json!({
+                        "choices": [{ "message": { "role": "assistant", "content": "[WORTH_COMMENT: YES] 有趣截图" } }],
+                        "usage": { "prompt_tokens": 80, "completion_tokens": 12 }
+                    }));
+                }
+                let n = calls.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    // 模拟主脑生成耗时，期间同发信人发出 @同行Bot 追问
+                    tokio::time::sleep(Duration::from_millis(260)).await;
+                }
+                Json(json!({
+                    "choices": [{ "message": { "role": "assistant", "content": format!("看图锐评第{}条", n + 1) } }],
+                    "usage": { "prompt_tokens": 180, "completion_tokens": 18 }
+                }))
+            }
+        }),
+    );
+    let grp_addr = spawn_http_router(grp_app).await;
+    let grp_url = format!("http://{grp_addr}/v1");
+
+    let mut cfg = make_test_config(&tmp, grp_url.clone(), grp_url);
+    cfg.vcp_group_agent = "qwen4-max".to_string();
+    cfg.vcp_group_casual_agent = "qwen4-max".to_string();
+    cfg.jev_endpoint = jev_url;
+    cfg.jev_api_key = "sk-test-jev".to_string();
+    cfg.enable_image = true;
+    cfg.random_reply_rate = 1.0;
+    cfg.random_reply_cooldown_seconds = 0;
+    cfg.random_reply_daily_limit = 10;
+    cfg.group_debounce_ms = 0;
+    cfg.user_cooldown_seconds = 0;
+    cfg.peer_bot_qq.insert("77777".to_string());
+
+    let store = Store::open(&cfg.data_dir, cfg.timezone_offset_hours).unwrap();
+    let fake_now = Arc::new(AtomicI64::new(1_769_500_000));
+    let clock = fake_now.clone();
+    let svc = BridgeService::new(cfg.clone(), store.clone())
+        .unwrap()
+        .with_test_hooks(
+            Arc::new(move || clock.load(Ordering::SeqCst)),
+            Arc::new(|_| Some(0.01)),
+            Duration::from_secs(2),
+        );
+    let addr = spawn_bridge(svc).await;
+    let mut ws = connect_test_ws(addr, &cfg.onebot_token, 9620).await;
+
+    // 1) 发信人 20001 先发一张纯图，触发在途 GroupRandom 看图生成
+    let t0 = fake_now.load(Ordering::SeqCst);
+    ws.send_event(json!({
+        "post_type": "message", "message_type": "group", "group_id": 70001,
+        "message_id": "v116_photo_1", "user_id": 20001, "time": t0,
+        "sender": { "card": "阿甲" },
+        "message": [{ "type": "image", "data": { "file": "a.png", "url": img_a_url, "sub_type": 0 } }]
+    }));
+    // 2) 90ms 后（仍在途生成中），同发信人紧接着发出 @同行Bot(77777) 提问
+    tokio::time::sleep(Duration::from_millis(90)).await;
+    fake_now.store(t0 + 5, Ordering::SeqCst);
+    ws.send_event(json!({
+        "post_type": "message", "message_type": "group", "group_id": 70001,
+        "message_id": "v116_at_peer_1", "user_id": 20001, "time": t0 + 5,
+        "sender": { "card": "阿甲" },
+        "message": [
+            { "type": "at", "data": { "qq": "77777" } },
+            { "type": "text", "data": { "text": " 怎么评价这几张" } }
+        ]
+    }));
+
+    // 等待在途生成收尾，确认被发送前复核静默弃发（绝不向 QQ 抢答！）
+    tokio::time::sleep(Duration::from_millis(320)).await;
+    assert!(
+        ws.try_recv_outbound().is_err(),
+        "同发信人在纯图后紧接 @同行Bot 时，在途随机看图回复必须静默弃发防抢答"
+    );
+    assert_eq!(
+        store.get_ledger_state("group:70001:msg:v116_photo_1").unwrap(),
+        Some((
+            "no_reply".to_string(),
+            Some("sender_at_other_presend_dropped".to_string())
+        ))
+    );
+
+    // 3) 3 分钟后（远超 12s 同行避让窗），同一发信人发另一张独立新图（无 @他人）应正常回复
+    fake_now.store(t0 + 180, Ordering::SeqCst);
+    ws.send_event(json!({
+        "post_type": "message", "message_type": "group", "group_id": 70001,
+        "message_id": "v116_photo_2", "user_id": 20001, "time": t0 + 180,
+        "sender": { "card": "阿甲" },
+        "message": [{ "type": "image", "data": { "file": "b.png", "url": img_b_url, "sub_type": 0 } }]
+    }));
+    let out = ws.recv_outbound().await;
+    assert!(
+        out.to_string().contains("看图锐评"),
+        "过往 @同行Bot 不得误伤之后独立的新晒图: {out}"
+    );
+}
+
 
 
 

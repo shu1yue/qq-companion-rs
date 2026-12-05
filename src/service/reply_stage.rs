@@ -128,6 +128,26 @@ impl BridgeService {
     ) -> bool {
         if trigger == TriggerKind::GroupRandom {
             if let Some(gid) = msg.group_id.as_deref() {
+                if self
+                    .buffer
+                    .sender_sent_at_other_since(gid, &msg.sender_id, msg.timestamp)
+                {
+                    info!(
+                        msg_id = %msg.platform_message_id,
+                        sender_id = %msg.sender_id,
+                        elapsed_ms = elapsed_ms,
+                        "主动冒泡生成期间同发信人紧接发出 @他人/同行Bot 追问，发送前静默弃发防抢答"
+                    );
+                    self.mark_batch_no_reply(
+                        msg,
+                        trigger,
+                        &vcp_ok.usage,
+                        quota_guard,
+                        "sender_at_other_presend_dropped",
+                        done_ts,
+                    );
+                    return true;
+                }
                 let newer_count =
                     self.buffer
                         .count_messages_since(gid, reserve_ts, coalesced_msg_ids);

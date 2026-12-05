@@ -134,6 +134,47 @@ impl GroupContextBuffer {
             .unwrap_or(false)
     }
 
+    /// 记录某群友显式 `@他人/@同行Bot` 的最新时间戳，供在途 `GroupRandom`（如先发纯图紧接 `@同行Bot`）在持锁/发送前静默避让防抢答。
+    pub fn mark_sender_at_other(&self, group_id: &str, sender_id: &str, now_ts: i64) {
+        if sender_id.trim().is_empty() {
+            return;
+        }
+        let mut guard = lock_unpoisoned(&self.followup);
+        let st = guard.entry(group_id.to_string()).or_default();
+        st.sender_at_other_ts
+            .retain(|_, &mut ts| now_ts.saturating_sub(ts) <= 600);
+        let entry = st
+            .sender_at_other_ts
+            .entry(sender_id.to_string())
+            .or_insert(0);
+        if now_ts > *entry {
+            *entry = now_ts;
+        }
+        while st.sender_at_other_ts.len() > MAX_TRACKED_BOT_MSG_IDS {
+            if let Some(oldest_key) = st
+                .sender_at_other_ts
+                .iter()
+                .min_by_key(|(_, &ts)| ts)
+                .map(|(k, _)| k.clone())
+            {
+                st.sender_at_other_ts.remove(&oldest_key);
+            } else {
+                break;
+            }
+        }
+    }
+
+    pub fn sender_sent_at_other_since(&self, group_id: &str, sender_id: &str, since_ts: i64) -> bool {
+        if sender_id.trim().is_empty() {
+            return false;
+        }
+        let guard = lock_unpoisoned(&self.followup);
+        guard
+            .get(group_id)
+            .and_then(|st| st.sender_at_other_ts.get(sender_id).copied())
+            .is_some_and(|ts| ts >= since_ts)
+    }
+
     pub fn record_human_activity(&self, group_id: &str, now_ts: i64) {
         let mut guard = lock_unpoisoned(&self.followup);
         let st = guard.entry(group_id.to_string()).or_default();

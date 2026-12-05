@@ -305,6 +305,25 @@ impl BridgeService {
             );
             return false;
         }
+        if trigger == TriggerKind::GroupRandom
+            && self
+                .buffer
+                .sender_sent_at_other_since(gid, &msg.sender_id, msg.timestamp)
+        {
+            info!(
+                msg_id = %msg.platform_message_id,
+                group_id = gid,
+                sender_id = %msg.sender_id,
+                "同发信人紧接发出了 @他人/同行Bot 追问，持锁后静默避让防跨消息抢答"
+            );
+            let _ = self.store.update_state(
+                &msg.dedup_key,
+                "filtered",
+                Some("sender_at_other_yield"),
+                now_ts,
+            );
+            return false;
+        }
         if trigger == TriggerKind::GroupRandom && batch.jev_approved {
             if batch.is_peer_bot {
                 if let Err(reason) = self.buffer.can_chime_peer_bot(gid, now_ts, 300, 300) {

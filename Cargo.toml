@@ -1,6 +1,6 @@
 [package]
 name = "qq-companion-rs"
-version = "1.1.5"
+version = "1.1.6"
 edition = "2021"
 description = "Lightweight, KV-cache-optimized Rust AI companion bridge for QQ (OneBot 11) with dual-system social awareness, 3-tier memory & relation graph, and native multimodal senses"
 license = "AGPL-3.0-or-later"
