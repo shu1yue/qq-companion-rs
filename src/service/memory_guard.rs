@@ -113,15 +113,18 @@ pub(super) fn is_invalid_alias_note(
         return true;
     }
     let lower_content = content.to_ascii_lowercase();
-    let content_mentions_peer_bot = (PEER_BOT_RESERVED_ALIASES
+    let mentions_peer_bot = PEER_BOT_RESERVED_ALIASES
         .iter()
         .any(|p| lower_content.contains(p))
         || peer_bot_names
             .iter()
-            .any(|n| !n.trim().is_empty() && lower_content.contains(&n.trim().to_ascii_lowercase())))
-        && ["ai", "机器人", "模型", "bot", "同行", "戏称", "音译", "谐音"]
-            .iter()
-            .any(|k| lower_content.contains(k));
+            .any(|n| !n.trim().is_empty() && lower_content.contains(&n.trim().to_ascii_lowercase()));
+    let has_human_qq = contains_explicit_qq_digits(content);
+    let content_mentions_peer_bot = mentions_peer_bot
+        && (!has_human_qq
+            || ["ai", "机器人", "模型", "bot", "同行", "戏称", "音译", "谐音"]
+                .iter()
+                .any(|k| lower_content.contains(k)));
     if content_mentions_peer_bot {
         return true;
     }
@@ -132,6 +135,42 @@ pub(super) fn is_invalid_alias_note(
             .iter()
             .any(|k| lower_content.contains(k));
     non_person_topic
+}
+
+fn contains_explicit_qq_digits(text: &str) -> bool {
+    let mut run = 0usize;
+    for ch in text.chars() {
+        if ch.is_ascii_digit() {
+            run += 1;
+        } else {
+            if (5..=15).contains(&run) {
+                return true;
+            }
+            run = 0;
+        }
+    }
+    (5..=15).contains(&run)
+}
+
+/// 清洗 `topic_key` 并自动将误标为 `称呼:` 的模型/平台/品牌戏称归入 `黑话:`。
+pub(super) fn normalize_distilled_note_topic_key(raw: &str, content: &str) -> String {
+    let key = sanitize_distilled_topic_key(raw);
+    let Some(term) = key
+        .strip_prefix("称呼:")
+        .or_else(|| key.strip_prefix("称呼："))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return key;
+    };
+    let low = content.to_ascii_lowercase();
+    let is_model_or_brand = ["模型", "大模型", "ai产品", "公司", "厂商", "平台"]
+        .iter()
+        .any(|k| low.contains(k));
+    if is_model_or_brand && !contains_explicit_qq_digits(content) {
+        return format!("黑话:{term}");
+    }
+    key
 }
 
 /// 清洗蒸馏模型偶发带入 `topic_key` 的目录元数据标签（如 `(imp=4)`、`（imp=5）`、`[重要度4]`、`topic_key="..."`），
@@ -928,5 +967,42 @@ mod tests {
             "老林、林哥"
         );
         assert!(is_invalid_alias_note("称呼:冰箱", "群友讨论冰箱贴周边", &peer_names));
+    }
+
+    #[test]
+    fn v115_alias_peer_bot_reclassify_and_episode_meta_variants() {
+        let peer_names = vec!["grok".to_string(), "隔壁猫猫".to_string()];
+        assert!(is_invalid_alias_note(
+            "称呼:小狐狸",
+            "群友强行指认grok为“小狐狸”并索取互动，被grok否认。",
+            &peer_names
+        ));
+        assert_eq!(
+            normalize_distilled_note_topic_key(
+                "称呼:小小大大",
+                "群友对MiniMax模型的戏称，该公司旗下产品包括海螺AI。"
+            ),
+            "黑话:小小大大"
+        );
+        assert_eq!(
+            normalize_distilled_note_topic_key("称呼:林警官", "群友对阿林(QQ:20007)的新戏称"),
+            "称呼:林警官"
+        );
+        assert_eq!(
+            super::super::episode_worker::sanitize_episode_summary(
+                "众人讨论可乐口味偏好，全程无小星发言。",
+                "小星"
+            ),
+            "众人讨论可乐口味偏好。"
+        );
+        assert_eq!(
+            super::super::episode_worker::sanitize_episode_keywords(
+                "盖章,桌面,版权,技术讨论",
+                "小星",
+                &[],
+                &peer_names
+            ),
+            "盖章,桌面,版权"
+        );
     }
 }

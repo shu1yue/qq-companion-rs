@@ -3,8 +3,8 @@ use super::heuristics::{
 };
 use super::memory_guard::{
     is_blocked_note_fields, is_blocked_profile_fields, is_cross_user_summary_bleed,
-    is_invalid_alias_note, is_peer_bot_misattributed_to_self, record_accepted_profile_in_place,
-    sanitize_combined_aliases, sanitize_distilled_topic_key,
+    is_invalid_alias_note, is_peer_bot_misattributed_to_self, normalize_distilled_note_topic_key,
+    record_accepted_profile_in_place, sanitize_combined_aliases,
     scrub_cross_user_alias_claims_in_summary,
 };
 use super::BridgeService;
@@ -495,7 +495,7 @@ impl BridgeService {
         }
 
         for n in batch.notes {
-            let clean_topic_key = sanitize_distilled_topic_key(&n.topic_key);
+            let clean_topic_key = normalize_distilled_note_topic_key(&n.topic_key, &n.content);
             if clean_topic_key.is_empty()
                 || is_blocked_note_fields(&clean_topic_key, &n.content, &n.keywords)
                 || is_invalid_alias_note(&clean_topic_key, &n.content, &dyn_peer_names)

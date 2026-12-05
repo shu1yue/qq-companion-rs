@@ -1238,7 +1238,7 @@ async fn test_v41_search_read_webpage_tavily_extract_and_chinese_round1_routing(
 /// v4.2.2 回归验收：连续 3 轮工具调用用尽额度后：
 /// 1) 中间工具轮顺口附带的过渡自语（如“找到老字号了，再确认下细节”）被剥离，不污染后续上下文；
 /// 2) 第 3 轮最后一个 tool 结果末尾自动注入「工具额度已全部用完、禁止再说再确认下」硬提示，
-///    同时第 4 轮传入 `tool_choice="none"` 强制产出完整终稿。
+///    同时第 4 轮保持 `tool_choice="auto"` 保护百炼隐式 KV Prefix Cache（不剥离工具声明前缀）。
 #[tokio::test]
 async fn test_v422_tool_budget_exhausted_injects_final_answer_guard_and_strips_interim_narration() {
     let g_app = Router::new().route(
@@ -1353,7 +1353,10 @@ async fn test_v422_tool_budget_exhausted_injects_final_answer_guard_and_strips_i
 
     let reqs = captured_reqs.lock().unwrap();
     assert_eq!(reqs.len(), 4, "3 轮搜索 + 1 轮最终收敛答复共 4 次主脑调用");
-    assert_eq!(reqs[3]["tool_choice"], "none");
+    assert_eq!(
+        reqs[3]["tool_choice"], "auto",
+        "收尾轮必须保持 tool_choice=auto 以保护百炼 KV Prefix Cache 不被剥离工具前缀炸穿"
+    );
 
     let final_msgs = reqs[3]["messages"].as_array().unwrap();
     let assistant_tool_msgs: Vec<&Value> = final_msgs
@@ -1774,4 +1777,129 @@ async fn test_v452_breaking_news_serper_dual_and_group_context_url_allowlist() {
             "read_webpage 遇 b23.tv 应直接短路引导改用 inspect_media: {tool_bili}"
         );
     }
+}
+
+/// v1.1.5 回归验收：工具额度用尽后的收尾轮默认保持 `tool_choice="auto"` 保护百炼隐式 KV Prefix Cache；
+/// 若极少数模型无视硬提示继续返回空正文 + `tool_calls`，则绝不超额执行工具，自动退回 1 次 `tool_choice="none"` 强制收尾。
+#[tokio::test]
+async fn test_v115_tool_budget_keeps_auto_and_falls_back_to_none_on_disobedience() {
+    let serper_hits = Arc::new(AtomicUsize::new(0));
+    let serper_hits_c = serper_hits.clone();
+    let serper_app = Router::new().route(
+        "/search",
+        post(move |Json(body): Json<Value>| {
+            let hits = serper_hits_c.clone();
+            async move {
+                hits.fetch_add(1, Ordering::SeqCst);
+                let q = body["q"].as_str().unwrap_or("");
+                Json(json!({
+                    "organic": [{
+                        "title": format!("核查-{q}"),
+                        "link": "https://example.com/fact",
+                        "snippet": "实测结果显示新版本已经正式发布"
+                    }]
+                }))
+            }
+        }),
+    );
+    let serper_addr = spawn_http_router(serper_app).await;
+
+    let llm_calls = Arc::new(AtomicUsize::new(0));
+    let captured_reqs: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let llm_calls_c = llm_calls.clone();
+    let captured_reqs_c = captured_reqs.clone();
+    let ds_app = Router::new().route(
+        "/v1/chat/completions",
+        post(move |Json(body): Json<Value>| {
+            let calls = llm_calls_c.clone();
+            let store = captured_reqs_c.clone();
+            async move {
+                store.lock().unwrap().push(body.clone());
+                let step = calls.fetch_add(1, Ordering::SeqCst);
+                if step == 0 || step == 1 {
+                    return Json(json!({
+                        "choices": [{
+                            "message": {
+                                "role": "assistant",
+                                "content": "",
+                                "tool_calls": [{
+                                    "id": format!("call_rnd_{step}"),
+                                    "type": "function",
+                                    "function": {
+                                        "name": "web_search",
+                                        "arguments": "{\"query\":\"新版本发布时间\"}"
+                                    }
+                                }]
+                            }
+                        }],
+                        "usage": { "prompt_tokens": 500, "completion_tokens": 20 }
+                    }));
+                }
+                Json(json!({
+                    "choices": [{
+                        "message": {
+                            "role": "assistant",
+                            "content": "查到了，新版本已经正式发布了"
+                        }
+                    }],
+                    "usage": { "prompt_tokens": 550, "completion_tokens": 25 }
+                }))
+            }
+        }),
+    );
+    let ds_addr = spawn_http_router(ds_app).await;
+
+    let tmp = TempDir::new().unwrap();
+    let ds_url = format!("http://{ds_addr}/v1");
+    let mut cfg = make_test_config(&tmp, ds_url.clone(), ds_url);
+    cfg.vcp_private_agent = "qwen4-max".to_string();
+    cfg.vcp_group_agent = "qwen4-max".to_string();
+    cfg.vcp_group_casual_agent = "qwen4-max".to_string();
+    cfg.serper_api_key = "serper-key".to_string();
+    cfg.serper_endpoint = format!("http://{serper_addr}/search");
+    cfg.anysearch_enabled = false;
+    cfg.enable_web_search = true;
+    cfg.enable_web_fetch = false;
+    cfg.group_debounce_ms = 0;
+    cfg.user_cooldown_seconds = 0;
+    cfg.random_reply_rate = 1.0;
+    cfg.random_reply_cooldown_seconds = 0;
+
+    let store = Store::open(&cfg.data_dir, cfg.timezone_offset_hours).unwrap();
+    let svc = BridgeService::new(cfg.clone(), store)
+        .unwrap()
+        .with_test_hooks(
+            Arc::new(|| 1_768_200_000),
+            Arc::new(|_| Some(0.01)),
+            Duration::from_secs(2),
+        );
+
+    let addr = spawn_bridge(svc).await;
+    let mut ws = connect_test_ws(addr, &cfg.onebot_token, 9997).await;
+
+    ws.send_event(json!({
+        "post_type": "message", "message_type": "group", "group_id": 70001,
+        "message_id": "v115_rnd_cache", "user_id": 88888, "time": 1_768_200_000,
+        "sender": { "card": "阿林" },
+        "message": "听说那个新版本已经悄悄正式发布了吗"
+    }));
+
+    let out = ws.recv_outbound().await;
+    assert!(out.to_string().contains("新版本已经正式发布了"));
+
+    assert_eq!(
+        serper_hits.load(Ordering::SeqCst),
+        1,
+        "GroupRandom 达到 max_rounds=1 后违逆返回 tool_calls 绝不能超额执行第 2 次工具"
+    );
+    let reqs = captured_reqs.lock().unwrap();
+    assert_eq!(reqs.len(), 3, "首轮搜证 + 保缓存 auto 收尾轮(违逆) + 兜底 none 收尾轮");
+    assert_eq!(reqs[0]["tool_choice"], "auto");
+    assert_eq!(reqs[1]["tool_choice"], "auto", "正常收尾轮优先保持 auto 保护百炼 KV Prefix Cache");
+    assert_eq!(reqs[2]["tool_choice"], "none", "模型违逆返回空正文+tool_calls 时自动退回 none 强制收尾");
+    assert_eq!(
+        reqs[1]["messages"].as_array().unwrap().len(),
+        reqs[2]["messages"].as_array().unwrap().len(),
+        "兜底重试绝不能把未执行的孤儿 tool_calls 塞进 messages"
+    );
 }

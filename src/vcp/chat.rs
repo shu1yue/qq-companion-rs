@@ -303,8 +303,10 @@ impl VcpClient {
         let has_fc_tools = !registry.is_empty();
         let mut total_usage = VcpUsage::default();
         let mut final_raw_text: Option<String> = None;
+        let mut force_no_tools = false;
+        let max_loop_iters = max_rounds + usize::from(has_fc_tools);
 
-        for round in 0..=max_rounds {
+        for round in 0..=max_loop_iters {
             let elapsed = started_at.elapsed();
             if elapsed >= overall_budget {
                 return Err(VcpCallError {
@@ -321,7 +323,7 @@ impl VcpClient {
                 registry,
                 route,
                 round,
-                max_rounds,
+                force_no_tools,
                 has_uninspected_media_ref,
                 !images.is_empty(),
             );
@@ -389,6 +391,13 @@ impl VcpClient {
 
             if let Some(txt) = choice_msg.content.filter(|t| !t.trim().is_empty()) {
                 final_raw_text = Some(txt);
+                break;
+            }
+            // 最后收尾轮优先保持 tool_choice="auto" 以 100% 复用上轮 KV Prefix Cache；
+            // 仅在极少数模型无视硬提示继续返回空正文 + tool_calls 时，不执行超额工具，退回 1 次 tool_choice="none" 强制收尾。
+            if has_fc_tools && !tool_calls.is_empty() && !force_no_tools {
+                force_no_tools = true;
+                continue;
             }
             break;
         }
@@ -452,7 +461,7 @@ fn build_round_tool_controls(
     registry: &ToolRegistry,
     route: &super::routing::ChatRoutePlan<'_>,
     round: usize,
-    max_rounds: usize,
+    force_no_tools: bool,
     has_uninspected_media_ref: bool,
     has_images: bool,
 ) -> (
@@ -463,6 +472,8 @@ fn build_round_tool_controls(
     let has_fc = !registry.is_empty();
     let tool_choice = if !has_fc {
         None
+    } else if force_no_tools {
+        Some(json!("none"))
     } else if round == 0
         && registry.has_web_search()
         && route.ds_forced_search
@@ -473,10 +484,8 @@ fn build_round_tool_controls(
             "type": "function",
             "function": { "name": "web_search" }
         }))
-    } else if round < max_rounds {
-        Some(json!("auto"))
     } else {
-        Some(json!("none"))
+        Some(json!("auto"))
     };
 
     // 仅在首轮且未配置外置 Serper/Tavily 时启用百炼内置搜索兜底，

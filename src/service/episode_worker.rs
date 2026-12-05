@@ -9,11 +9,12 @@ use super::BridgeService;
 use crate::models::Scene;
 use crate::util::local_fixed_offset;
 use chrono::TimeZone;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use tracing::{info, warn};
 
 const EPISODE_STOPWORD_KEYWORDS: &[&str] = &[
     "聊天", "闲聊", "调侃", "吐槽", "群友", "图片", "疑惑", "玩梗", "讨论", "互动", "表情包",
+    "技术讨论", "日常闲聊", "群聊互动",
 ];
 const EPISODE_OPS_NOISE_KEYWORDS: &[&str] = &[
     "token", "缓存", "ttl", "缓存命中率", "记忆蒸馏", "bot架构", "提示词", "prompt", "碳消耗",
@@ -228,6 +229,16 @@ impl BridgeService {
                 })
                 .count();
             let offset = local_fixed_offset(self.cfg.timezone_offset_hours);
+            let primary_aliases: HashMap<String, String> = self
+                .store
+                .list_memory_profiles(scope)
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|p| {
+                    let first = split_alias_tokens(&p.aliases).next()?;
+                    Some((p.user_id, first.to_string()))
+                })
+                .collect();
             let text = rows
                 .iter()
                 .map(|r| {
@@ -238,6 +249,14 @@ impl BridgeService {
                         .unwrap_or_else(|| "--:--:--".to_string());
                     if r.is_bot_self {
                         format!("[{ts}] {bot_name}(我): {}", r.content)
+                    } else if let Some(alias) = primary_aliases
+                        .get(&r.sender_id)
+                        .filter(|a| !r.sender_name.contains(a.as_str()))
+                    {
+                        format!(
+                            "[{ts}] {}[常称:{alias}](QQ:{}): {}",
+                            r.sender_name, r.sender_id, r.content
+                        )
                     } else {
                         format!("[{ts}] {}(QQ:{}): {}", r.sender_name, r.sender_id, r.content)
                     }
@@ -383,7 +402,9 @@ fn is_episode_meta_comment_clause(clause: &str, bot_name: &str) -> bool {
     let bn = bot_name.trim().to_ascii_lowercase();
     let bot_silent_tags = [
         "全程未发言",
+        "全程无发言",
         "本段未发言",
+        "本段无发言",
         "期间未发言",
         "未参与讨论",
         "未参与此段讨论",
@@ -393,6 +414,14 @@ fn is_episode_meta_comment_clause(clause: &str, bot_name: &str) -> bool {
         return true;
     }
     if !bn.is_empty() {
+        if low == format!("全程无{bn}发言")
+            || low == format!("本段无{bn}发言")
+            || low == format!("期间无{bn}发言")
+            || low == format!("无{bn}发言")
+            || low == format!("全程无{bn}参与")
+        {
+            return true;
+        }
         if let Some(rest) = low.strip_prefix(&bn) {
             let r = rest.trim();
             return matches!(
