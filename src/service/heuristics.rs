@@ -36,7 +36,7 @@ pub(super) fn is_meta_debug_chatter(text: &str) -> bool {
 
 /// 记忆/胶囊落盘专用窄词表：仅拦截无歧义的自研运维词，绝不把正常游戏/职场词（“命中率/降本/提示词/调参”）误杀整段胶囊。
 pub(super) fn is_memory_meta_chatter(text: &str) -> bool {
-    const STRICT_OPS_HINTS: [&str; 22] = [
+    const STRICT_OPS_HINTS: &[&str] = &[
         "light river",
         "lightriver",
         "vcptoolbox",
@@ -59,9 +59,104 @@ pub(super) fn is_memory_meta_chatter(text: &str) -> bool {
         "ai功能压测",
         "ai压测",
         "剧本台词",
+        "隐式缓存",
+        "显式缓存",
+        "system prompt",
+        "bridge层",
+        "交互熔断",
+        "付费层级",
     ];
     let lower = text.to_lowercase();
     STRICT_OPS_HINTS.iter().any(|kw| lower.contains(kw))
+}
+
+/// 拦截非 `称呼:` 前缀的不合规长期笔记（不误伤 72 条混聊阶段胶囊，也不拦截 `黑话:`/`群梗:` 合法外号映射）：
+/// 1) 以同行/自身 AI 为主角的 `AI创作:` / `AI行为:` / `AI生日:` / `AI口癖:` / `AI设置:` 笔记；
+/// 2) 挂错 `健康:` 前缀的软件/渠道/额度运维异常（无人类身心健康词）；
+/// 3) AI 工具/渠道额度重置、断流切换、API 成本调优类一次性运维笔记；
+/// 4) 非 `黑话:`/`群梗:` 笔记中直接绑定同行或屏蔽 Bot 的 QQ 号。
+pub(super) fn is_invalid_non_alias_note(
+    topic_key: &str,
+    content: &str,
+    keywords: &str,
+    peer_bot_qq: &std::collections::HashSet<String>,
+    blocked_bot_qq: &std::collections::HashSet<String>,
+) -> bool {
+    let key_trim = topic_key.trim();
+    let prefix_low = key_trim
+        .split_once([':', '：'])
+        .map(|(p, _)| p.trim().to_ascii_lowercase());
+    if matches!(
+        prefix_low.as_deref(),
+        Some("ai创作" | "ai行为" | "ai生日" | "ai口癖" | "ai设置")
+    ) {
+        return true;
+    }
+    let combined = format!("{key_trim} {content} {keywords}").to_lowercase();
+    const NOTE_ONLY_OPS_HINTS: &[&str] = &[
+        "ai studio",
+        "api成本",
+        "api开销",
+        "vertex渠道",
+        "vertex断流",
+        "vertex不可用",
+    ];
+    if NOTE_ONLY_OPS_HINTS.iter().any(|kw| combined.contains(kw)) {
+        return true;
+    }
+    let has_tool_ops_pair = (combined.contains("antigravity") || combined.contains("vertex"))
+        && ["额度", "渠道", "断流", "缓存", "耐用", "付费", "软件", "api", "token"]
+            .iter()
+            .any(|ctx| combined.contains(ctx));
+    if has_tool_ops_pair {
+        return true;
+    }
+    if prefix_low.as_deref() == Some("健康") {
+        let looks_like_ops = [
+            "软件", "重置", "渠道", "断流", "缓存", "api", "模型", "服务器", "vertex",
+            "ai studio", "token", "代理", "报错",
+        ]
+        .iter()
+        .any(|k| combined.contains(k));
+        let has_human_health = [
+            "睡", "病", "伤", "疼", "痛", "医院", "药", "体检", "腰", "感冒", "发烧", "出汗",
+            "作息", "手术", "减肥", "健身", "过敏", "熬夜", "医生", "胃", "头晕",
+        ]
+        .iter()
+        .any(|k| combined.contains(k));
+        if looks_like_ops && !has_human_health {
+            return true;
+        }
+    }
+    let is_slang_mapping = matches!(prefix_low.as_deref(), Some("黑话" | "群梗"));
+    if !is_slang_mapping {
+        for qq in peer_bot_qq.iter().chain(blocked_bot_qq.iter()) {
+            let q = qq.trim();
+            if q.len() >= 5
+                && q.bytes().all(|b| b.is_ascii_digit())
+                && (contains_qq_token(key_trim, q) || contains_qq_token(content, q))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn contains_qq_token(text: &str, qq: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut start = 0;
+    while let Some(rel) = text[start..].find(qq) {
+        let idx = start + rel;
+        let end = idx + qq.len();
+        let left_ok = idx == 0 || !bytes[idx - 1].is_ascii_digit();
+        let right_ok = end == bytes.len() || !bytes[end].is_ascii_digit();
+        if left_ok && right_ok {
+            return true;
+        }
+        start = idx + 1;
+    }
+    false
 }
 
 pub(super) fn contains_pii(text: &str) -> bool {

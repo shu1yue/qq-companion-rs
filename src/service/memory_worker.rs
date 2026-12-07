@@ -1,5 +1,6 @@
 use super::heuristics::{
-    contains_banned_owner_label, contains_pii, is_memory_meta_chatter, is_substantive_human_message,
+    contains_banned_owner_label, contains_pii, is_invalid_non_alias_note, is_memory_meta_chatter,
+    is_substantive_human_message,
 };
 use super::memory_guard::{
     is_blocked_note_fields, is_blocked_profile_fields, is_cross_user_summary_bleed,
@@ -499,6 +500,7 @@ impl BridgeService {
             if clean_topic_key.is_empty()
                 || is_blocked_note_fields(&clean_topic_key, &n.content, &n.keywords)
                 || is_invalid_alias_note(&clean_topic_key, &n.content, &dyn_peer_names)
+                || is_invalid_non_alias_note(&clean_topic_key, &n.content, &n.keywords, &self.cfg.peer_bot_qq, &self.cfg.blocked_bot_qq)
             {
                 warn!(scope = %scope, topic_key = %n.topic_key, "记忆落盘护栏拦截不合规笔记");
                 continue;

@@ -473,10 +473,14 @@ impl JevClient {
 
         let (input, img_count) = build_google_multimodal_input(&text_state, images);
         if img_count == 0 {
-            if caption.trim().is_empty() {
-                warn!(image_count = images.len(), "纯图无可用非表情包图（可能为表情包/GIF/超 2.4MB），跳过 Google 多模态晒图门禁");
+            let has_oversized_static = images.iter().any(|i| {
+                !i.is_sticker && i.byte_len > 2_400_000
+                    && matches!(i.mime.to_ascii_lowercase().as_str(), "image/jpeg" | "image/jpg" | "image/png" | "image/webp")
+            });
+            if caption.trim().is_empty() && !has_oversized_static {
+                info!(image_count = images.len(), "纯图无可用非表情包图（表情包/GIF/空图），跳过 Google 多模态晒图门禁");
             } else {
-                info!(image_count = images.len(), "带文消息附图不可用于 Google 晒图门禁，跳过图门禁继续按正文链路评估");
+                info!(image_count = images.len(), oversized_static = has_oversized_static, "图片不走 Google 晒图门禁（超 2.4MB 原图将降级 Flash 或按正文评估）");
             }
             return Err(JevError::MalformedResponse);
         }
@@ -523,11 +527,7 @@ fn extract_yes_prob(parsed: &DecisionResponse, key: &str) -> Result<f64, JevErro
 
 fn extract_google_image_part(img: &ResolvedImage) -> Option<Value> {
     if img.byte_len == 0 || img.byte_len > 2_400_000 {
-        warn!(
-            byte_len = img.byte_len,
-            mime = %img.mime,
-            "图片超出 Google Decisions 2.4MB 单图限制或为空，已跳过"
-        );
+        info!(byte_len = img.byte_len, mime = %img.mime, "图片超出 Google Decisions 2.4MB 单图限制或为空，已跳过");
         return None;
     }
     let mime_lower = img.mime.to_ascii_lowercase();
@@ -536,10 +536,7 @@ fn extract_google_image_part(img: &ResolvedImage) -> Option<Value> {
         "image/png" => "image/png",
         "image/webp" => "image/webp",
         _ => {
-            warn!(
-                mime = %img.mime,
-                "图片格式不受 Google Decisions 支持（如 GIF），已跳过"
-            );
+            info!(mime = %img.mime, "图片格式不受 Google Decisions 支持（如 GIF），已跳过");
             return None;
         }
     };

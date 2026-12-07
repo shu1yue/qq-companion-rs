@@ -3,7 +3,7 @@ use crate::util::{local_fixed_offset, lock_unpoisoned, truncate_chars};
 use chrono::TimeZone;
 use rusqlite::{params, OptionalExtension, TransactionBehavior};
 
-const GROUP_HISTORY_FLOOR_ROWS: usize = 300;
+const GROUP_HISTORY_FLOOR_ROWS: usize = 1200;
 const PRIVATE_HISTORY_KEEP_ROWS: i64 = 240;
 const BOT_SELF_KEEP_ROWS: i64 = 100;
 

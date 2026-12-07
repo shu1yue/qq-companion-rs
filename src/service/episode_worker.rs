@@ -17,8 +17,9 @@ const EPISODE_STOPWORD_KEYWORDS: &[&str] = &[
     "技术讨论", "日常闲聊", "群聊互动",
 ];
 const EPISODE_OPS_NOISE_KEYWORDS: &[&str] = &[
-    "token", "缓存", "ttl", "缓存命中率", "记忆蒸馏", "bot架构", "提示词", "prompt", "碳消耗",
-    "kv缓存", "api账单", "反代", "思维链",
+    "token", "缓存", "ttl", "缓存命中率", "记忆蒸馏", "蒸馏", "bot架构", "提示词", "prompt",
+    "碳消耗", "kv缓存", "api账单", "api成本", "api开销", "反代", "思维链", "隐式缓存",
+    "显式缓存", "bridge层", "system prompt",
 ];
 const MAX_EPISODE_KEYWORDS: usize = 8;
 

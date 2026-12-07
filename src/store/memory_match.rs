@@ -21,14 +21,18 @@ fn truncate_chars_clean_boundary(s: &str, max_chars: usize) -> String {
             end = back;
         }
     }
-    // 若尾段 18 字符内存在分句标点（且至少保留 65% 预算），优先在标点处干净收尾
+    // 若尾段 36 字符内存在分句标点（且至少保留 65% 预算），优先在强分句标点（；;。）或逗号处干净收尾，避免截出半截中文词
     let min_keep = (max_chars * 65) / 100;
-    let search_floor = end.saturating_sub(18).max(min_keep);
-    for idx in (search_floor..end).rev() {
-        if matches!(chars[idx], '；' | ';' | '。' | '，' | ',') {
-            end = idx;
-            break;
-        }
+    let search_floor = end.saturating_sub(36).max(min_keep);
+    let strong_break = (search_floor..end)
+        .rev()
+        .find(|&idx| matches!(chars[idx], '；' | ';' | '。'));
+    if let Some(idx) = strong_break.or_else(|| {
+        (search_floor..end)
+            .rev()
+            .find(|&idx| matches!(chars[idx], '，' | ','))
+    }) {
+        end = idx;
     }
     chars[..end]
         .iter()

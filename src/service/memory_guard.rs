@@ -1005,4 +1005,84 @@ mod tests {
             "盖章,桌面,版权"
         );
     }
+
+    #[test]
+    fn v117_ops_peer_note_guards_and_clean_profile_truncation() {
+        use super::super::heuristics::is_invalid_non_alias_note;
+        let peers = HashSet::from(["77777".to_string(), "77778".to_string()]);
+        let blocked = HashSet::from(["99999".to_string()]);
+
+        assert!(is_invalid_non_alias_note(
+            "AI创作:测试歌词",
+            "BotB(QQ:77778)创作的复古风格歌词",
+            "歌词,复古",
+            &peers,
+            &blocked
+        ));
+        assert!(is_invalid_non_alias_note(
+            "AI行为:BotB口癖变更",
+            "确认已删除默认高频触发词",
+            "口癖",
+            &peers,
+            &blocked
+        ));
+        assert!(is_invalid_non_alias_note(
+            "健康:渠道重置异常",
+            "Vertex渠道断流切AI Studio付费层级",
+            "vertex,重置",
+            &peers,
+            &blocked
+        ));
+        assert!(is_invalid_non_alias_note(
+            "日常:随口推荐",
+            "BotB(QQ:77778)推荐了一家餐厅",
+            "餐厅",
+            &peers,
+            &blocked
+        ));
+        assert!(is_blocked_note_fields(
+            "技术:隐式缓存TTL",
+            "隐式缓存TTL延长至12小时",
+            "缓存"
+        ));
+        assert!(is_blocked_note_fields(
+            "技术:省钱配置",
+            "通过Bridge层设置交互熔断",
+            "配置"
+        ));
+        assert!(!is_invalid_non_alias_note(
+            "健康:腰伤复健",
+            "2026年12月上旬硬拉受伤，休整三天后做有氧",
+            "腰伤,复健",
+            &peers,
+            &blocked
+        ));
+        assert!(!is_invalid_non_alias_note(
+            "游戏:副本重置时间",
+            "每周四凌晨副本重置，含Antigravity引擎关卡",
+            "副本,关卡",
+            &peers,
+            &blocked
+        ));
+        assert!(!is_invalid_non_alias_note(
+            "黑话:BotA",
+            "群内同行AI(QQ:77777)的常见昵称",
+            "BotA,grok",
+            &peers,
+            &blocked
+        ));
+        assert_eq!(
+            super::super::episode_worker::sanitize_episode_keywords(
+                "切尔西,利物浦,英超,API成本,蒸馏,德比",
+                "小星",
+                &[],
+                &[]
+            ),
+            "切尔西,利物浦,英超,德比"
+        );
+        let raw = "主力机配置较高，长期熬夜；主玩卡牌游戏，线下店赛三战三胜；手机换了新款；英超老球迷；偏好牛肉面；部署并擅长通过长配置控制交互轮数以节省大量开销成本；相处印象：爱折腾的夜猫子";
+        let clipped = crate::store::truncate_profile_summary(raw, 78);
+        assert!(clipped.ends_with("；相处印象：爱折腾的夜猫子"), "{clipped}");
+        assert!(clipped.contains("偏好牛肉面；相处印象："), "{clipped}");
+    }
 }

@@ -3294,8 +3294,9 @@ async fn test_v112_duplicate_random_image_cooldown_and_distill_date_anchor() {
         .to_string();
     assert!(
         sys_txt.contains(&format!("当前本地日期：{expected_year}"))
-            && sys_txt.contains("不超过 12 字且最多含 1 个冒号"),
-        "distill_memories 提示词必须注入当日日期锚点与紧凑 topic_key 约束: {sys_txt}"
+            && sys_txt.contains("不超过 12 字且最多含 1 个冒号")
+            && sys_txt.contains("严禁建档 QQ 名单：10001、77777、99999"),
+        "distill_memories 提示词必须注入当日日期锚点、紧凑 topic_key 与严禁建档 Bot QQ 名单: {sys_txt}"
     );
 }
 

@@ -1,3 +1,4 @@
+use super::heuristics::is_invalid_non_alias_note;
 use super::memory_guard::{
     is_blocked_note_fields, is_blocked_profile_fields, is_invalid_alias_note,
     normalize_summary_for_similarity, record_accepted_profile_in_place, sanitize_combined_aliases,
@@ -209,6 +210,13 @@ impl BridgeService {
             if clean_key.is_empty()
                 || is_blocked_note_fields(&clean_key, &n.content, &n.keywords)
                 || is_invalid_alias_note(&clean_key, &n.content, &dyn_peer_names)
+                || is_invalid_non_alias_note(
+                    &clean_key,
+                    &n.content,
+                    &n.keywords,
+                    &self.cfg.peer_bot_qq,
+                    &self.cfg.blocked_bot_qq,
+                )
             {
                 continue;
             }
