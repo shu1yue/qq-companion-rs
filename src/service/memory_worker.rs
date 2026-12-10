@@ -183,6 +183,7 @@ impl BridgeService {
                     let mut active_uids: Vec<String> = Vec::new();
                     let transcript: String = rows
                         .iter()
+                        .filter(|r| r.is_bot_self || (!svc.cfg.peer_bot_qq.contains(&r.sender_id) && !svc.cfg.blocked_bot_qq.contains(&r.sender_id)))
                         .map(|r| {
                             if !r.is_bot_self && !active_uids.iter().any(|u| u == &r.sender_id) {
                                 active_uids.push(r.sender_id.clone());

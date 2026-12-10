@@ -275,6 +275,7 @@ impl BridgeService {
                     let offset = local_fixed_offset(self.cfg.timezone_offset_hours);
                     let msg_lines = rows
                         .iter()
+                        .filter(|r| r.is_bot_self || (!self.cfg.peer_bot_qq.contains(&r.sender_id) && !self.cfg.blocked_bot_qq.contains(&r.sender_id)))
                         .map(|r| {
                             let t = offset
                                 .timestamp_opt(r.timestamp, 0)

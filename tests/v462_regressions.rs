@@ -3415,6 +3415,77 @@ async fn test_v116_presend_yield_when_sender_follows_photo_with_at_peer_bot() {
     );
 }
 
+/// v1.1.8 回归验收：
+/// 后台长期记忆蒸馏拼装群聊 transcript 时，必须从数据源头剔除同行 Bot（`peer_bot_qq`）与屏蔽 Bot（`blocked_bot_qq`）
+/// 的发言正文，同时保留人类群友原话并正常推进蒸馏水位线。
+#[tokio::test]
+async fn test_v118_distill_excludes_peer_bot_messages_from_transcript() {
+    let tmp = TempDir::new().unwrap();
+    let grp_vcp = MockVcpState::new(r#"{"profiles":[],"notes":[],"relations":[]}"#);
+    let priv_url = spawn_mock_vcp(MockVcpState::new("ok")).await;
+    let grp_url = spawn_mock_vcp(grp_vcp.clone()).await;
+
+    let mut cfg = make_test_config(&tmp, priv_url, grp_url);
+    cfg.enable_long_term_memory = true;
+    cfg.memory_distill_batch_size = 2;
+    cfg.memory_distill_min_interval_secs = 0;
+    cfg.group_debounce_ms = 0;
+    cfg.user_cooldown_seconds = 0;
+    cfg.random_reply_rate = 0.0;
+    cfg.peer_bot_qq.insert("77777".to_string());
+    cfg.blocked_bot_qq.insert("99999".to_string());
+
+    let store = Store::open(&cfg.data_dir, cfg.timezone_offset_hours).unwrap();
+    let t0 = 1_775_000_000i64;
+    let fake_now = Arc::new(AtomicI64::new(t0));
+    let clock = fake_now.clone();
+    let svc = BridgeService::new(cfg.clone(), store.clone())
+        .unwrap()
+        .with_test_hooks(
+            Arc::new(move || clock.load(Ordering::SeqCst)),
+            Arc::new(|_| Some(0.99)),
+            Duration::from_secs(2),
+        );
+    let addr = spawn_bridge(svc).await;
+    let ws = connect_test_ws(addr, &cfg.onebot_token, 10101).await;
+
+    ws.send_event(json!({
+        "post_type": "message", "message_type": "group", "group_id": 70001,
+        "message_id": "v118_h1", "user_id": 20001, "time": t0,
+        "sender": { "card": "阿甲" },
+        "message": [{ "type": "text", "data": { "text": "我最近在玩动作新游，手感挺不错的" } }]
+    }));
+    fake_now.store(t0 + 2, Ordering::SeqCst);
+    ws.send_event(json!({
+        "post_type": "message", "message_type": "group", "group_id": 70001,
+        "message_id": "v118_peer", "user_id": 77777, "time": t0 + 2,
+        "sender": { "card": "PeerBot" },
+        "message": [{ "type": "text", "data": { "text": "通用菜谱科普：200度烘烤25分钟铺调料" } }]
+    }));
+    fake_now.store(t0 + 4, Ordering::SeqCst);
+    ws.send_event(json!({
+        "post_type": "message", "message_type": "group", "group_id": 70001,
+        "message_id": "v118_h2", "user_id": 20002, "time": t0 + 4,
+        "sender": { "card": "阿乙" },
+        "message": [{ "type": "text", "data": { "text": "周末一起联机打副本呀，我晚上八点在线" } }]
+    }));
+
+    for _ in 0..40 {
+        if grp_vcp.call_count() >= 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(grp_vcp.call_count(), 1, "两条有效人类消息应触发 1 次后台蒸馏");
+    let req = grp_vcp.last_request().unwrap();
+    let user_txt = req["messages"][1]["content"].as_str().unwrap_or("");
+    assert!(user_txt.contains("动作新游") && user_txt.contains("晚上八点在线"), "人类原话必须保留: {user_txt}");
+    assert!(
+        !user_txt.contains("通用菜谱科普") && !user_txt.contains("77777") && !user_txt.contains("PeerBot"),
+        "同行 Bot 正文必须从长期记忆蒸馏输入源头彻底剔除: {user_txt}"
+    );
+}
+
 
 
 
