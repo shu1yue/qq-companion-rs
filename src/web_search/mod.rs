@@ -340,11 +340,11 @@ fn merge_batches(batches: Vec<EngineBatch>, wall_ms: f64) -> WebSearchOutput {
     let mut hit_idx = 0usize;
     let max_len = batches.iter().map(|b| b.hits.len()).max().unwrap_or(0);
     for rank in 0..max_len {
-        if hit_idx >= 8 {
+        if hit_idx >= 10 {
             break;
         }
         for b in &batches {
-            if hit_idx >= 8 {
+            if hit_idx >= 10 {
                 break;
             }
             let Some(hit) = b.hits.get(rank) else {

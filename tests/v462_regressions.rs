@@ -1685,7 +1685,9 @@ async fn test_v471_universal_serper_news_tbs_fallback_and_no_tavily_hijack() {
 
     let tms = captured_tool_msgs.lock().unwrap();
     assert!(tms[0].contains("机核GCORES") && tms[0].contains("27年10月28日"), "中文无 tbs 兜底必须捞出机核快讯: {}", tms[0]);
+    assert!(tms[0].find("旧网页结果").unwrap() < tms[0].find("机核GCORES").unwrap(), "未指定 day/week 时自然网页应排在快讯之前以免挤掉官网: {}", tms[0]);
     assert!(tms[1].contains("Gematsu") && tms[1].contains("October 28, 2027"), "英文次轮必须走 Serper /news 捞出 Gematsu: {}", tms[1]);
+    assert!(tms[1].find("Gematsu").unwrap() < tms[1].find("旧网页结果").unwrap(), "指定 week 时快讯必须置顶: {}", tms[1]);
 }
 
 /// 13. v4.7.2 分块 Append-only Layer 1b 胶囊窗（8->16 不顶掉头部保隐式前缀）+ 群聊分场景视觉像素上限（GroupRandom=1MP vs @=2.07MP）：

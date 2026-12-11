@@ -127,11 +127,7 @@ pub(super) async fn call_serper_lens(
         }
     }
 
-    let items = if !parsed.organic.is_empty() {
-        parsed.organic
-    } else {
-        parsed.visual_matches
-    };
+    let items = parsed.organic.into_iter().chain(parsed.visual_matches);
     let mut rank = 0usize;
     for item in items {
         let title = item.title.trim();

@@ -25,6 +25,22 @@ pub fn normalize_url_for_allowlist(raw: &str) -> String {
             if parsed.port() == default_port {
                 let _ = parsed.set_port(None);
             }
+            if parsed.query().is_some() {
+                let kept: Vec<(String, String)> = parsed
+                    .query_pairs()
+                    .filter(|(k, _)| !is_tracking_query_param(k))
+                    .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                    .collect();
+                if kept.is_empty() {
+                    parsed.set_query(None);
+                } else {
+                    let mut ser = parsed.query_pairs_mut();
+                    ser.clear();
+                    for (k, v) in kept {
+                        ser.append_pair(&k, &v);
+                    }
+                }
+            }
             let s = parsed.as_str().trim_end_matches('/');
             decode_percent_utf8_lossy(s)
         }
@@ -34,6 +50,15 @@ pub fn normalize_url_for_allowlist(raw: &str) -> String {
         }
     };
     normalized
+}
+
+fn is_tracking_query_param(key: &str) -> bool {
+    let low = key.trim().to_ascii_lowercase();
+    low.starts_with("utm_")
+        || matches!(
+            low.as_str(),
+            "srsltid" | "fbclid" | "gclid" | "msclkid" | "spm" | "spm_id_from" | "vd_source"
+        )
 }
 
 /// 从用户消息、引用摘要或群聊上下文中提取全部 `http://` / `https://` 链接（忽略 scheme 大小写）：
@@ -234,5 +259,22 @@ mod tests {
         assert!(is_known_login_wall_domain("https://www.reddit.com/r/Gunpla/comments/123"));
         assert!(is_known_login_wall_domain("https://mp.weixin.qq.com/s/abc"));
         assert!(is_known_login_wall_domain("https://tieba.baidu.com/p/999"));
+    }
+
+    #[test]
+    fn strips_tracking_query_params_without_dropping_real_params() {
+        let with_track = normalize_url_for_allowlist(
+            "https://shop.example.com/products/frame?srsltid=AY6E960abc&utm_source=google&id=42",
+        );
+        let clean = normalize_url_for_allowlist("https://shop.example.com/products/frame?id=42");
+        assert_eq!(with_track, clean);
+        assert_eq!(
+            normalize_url_for_allowlist("https://example.com/item?srsltid=XYZ"),
+            "https://example.com/item"
+        );
+        assert_ne!(
+            normalize_url_for_allowlist("https://example.com/watch?v=aaa"),
+            normalize_url_for_allowlist("https://example.com/watch?v=bbb")
+        );
     }
 }

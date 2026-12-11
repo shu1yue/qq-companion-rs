@@ -163,30 +163,41 @@ pub(super) async fn call_serper(
         };
         if !news_hits.is_empty() {
             let news_count = news_hits.len();
-            let mut merged: Vec<SearchHit> = Vec::with_capacity(8);
+            let news_first = is_day_range || is_week_range;
+            let mut merged: Vec<SearchHit> = Vec::with_capacity(10);
             let mut seen: HashSet<String> = HashSet::new();
-            for hit in news_hits.into_iter().take(max_news_take) {
-                let key = normalize_url_for_allowlist(&hit.url);
-                if key.is_empty() || seen.insert(key) {
-                    merged.push(hit);
-                }
-            }
-            for hit in batch.hits {
-                if merged.len() >= 8 {
-                    break;
+            let mut push_unique = |hit: SearchHit| {
+                if merged.len() >= 10 {
+                    return;
                 }
                 let key = normalize_url_for_allowlist(&hit.url);
                 if key.is_empty() || seen.insert(key) {
                     merged.push(hit);
+                }
+            };
+            if news_first {
+                for hit in news_hits.into_iter().take(max_news_take) {
+                    push_unique(hit);
+                }
+                for hit in batch.hits {
+                    push_unique(hit);
+                }
+            } else {
+                for hit in batch.hits.into_iter().take(7) {
+                    push_unique(hit);
+                }
+                for hit in news_hits.into_iter().take(max_news_take) {
+                    push_unique(hit);
                 }
             }
             batch.hits = merged;
             info!(
                 query = query,
                 news_hits = news_count,
+                news_first = news_first,
                 news_tbs = news_tbs.unwrap_or("none"),
                 merged_total = batch.hits.len(),
-                "Serper Google News 实时快讯并发命中并前置合并"
+                "Serper Google News 实时快讯并发命中并合并"
             );
         }
         return Ok(batch);
@@ -202,7 +213,7 @@ async fn call_serper_web(
     tbs: Option<&'static str>,
     hl: &'static str,
 ) -> Result<EngineBatch, String> {
-    let mut body = json!({ "q": query, "hl": hl, "num": 6 });
+    let mut body = json!({ "q": query, "hl": hl, "num": 7 });
     if let Some(t) = tbs {
         body["tbs"] = Value::String(t.to_string());
     }
@@ -262,7 +273,7 @@ async fn call_serper_web(
     let hits = parsed
         .organic
         .into_iter()
-        .take(6)
+        .take(7)
         .filter(|i| !i.title.trim().is_empty() || !i.snippet.trim().is_empty())
         .map(|i| SearchHit {
             source_tag: "Google",
