@@ -1,6 +1,6 @@
 use super::heuristics::{
-    contains_banned_owner_label, contains_pii, is_invalid_non_alias_note, is_memory_meta_chatter,
-    is_substantive_human_message,
+    contains_banned_owner_label, contains_pii, format_peer_bot_transcript_line,
+    is_invalid_non_alias_note, is_memory_meta_chatter, is_substantive_human_message,
 };
 use super::memory_guard::{
     is_blocked_note_fields, is_blocked_profile_fields, is_cross_user_summary_bleed,
@@ -183,9 +183,10 @@ impl BridgeService {
                     let mut active_uids: Vec<String> = Vec::new();
                     let transcript: String = rows
                         .iter()
-                        .filter(|r| r.is_bot_self || (!svc.cfg.peer_bot_qq.contains(&r.sender_id) && !svc.cfg.blocked_bot_qq.contains(&r.sender_id)))
+                        .filter(|r| r.is_bot_self || !svc.cfg.blocked_bot_qq.contains(&r.sender_id))
                         .map(|r| {
-                            if !r.is_bot_self && !active_uids.iter().any(|u| u == &r.sender_id) {
+                            let is_peer = !r.is_bot_self && svc.cfg.peer_bot_qq.contains(&r.sender_id);
+                            if !r.is_bot_self && !is_peer && !active_uids.iter().any(|u| u == &r.sender_id) {
                                 active_uids.push(r.sender_id.clone());
                             }
                             let time_str = offset
@@ -195,6 +196,8 @@ impl BridgeService {
                                 .unwrap_or_else(|| "--:--:--".to_string());
                             if r.is_bot_self {
                                 format!("[{time_str}] {bot_name}(我): {}", r.content)
+                            } else if is_peer {
+                                format_peer_bot_transcript_line(&time_str, &r.sender_name, &r.content, true)
                             } else {
                                 format!("[{time_str}] {}(QQ:{}): {}", r.sender_name, r.sender_id, r.content)
                             }

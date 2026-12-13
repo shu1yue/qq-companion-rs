@@ -1,4 +1,4 @@
-use super::protocol::{extract_api_usage, ChatCompletionRequest, ChatMessage};
+use super::protocol::{extract_api_usage, ChatCompletionRequest, ChatMessage, ResponseFormat};
 use super::{is_dashscope_backend, VcpClient, VcpError};
 use crate::models::{Scene, VcpUsage};
 use crate::util::{local_fixed_offset, truncate_chars};
@@ -165,9 +165,9 @@ impl VcpClient {
   \"relations\": [{{\"from_id\": \"纯数字QQ号或BOT(仅代表{bot_name}自己)\", \"to_id\": \"对方纯数字QQ号\", \"strength\": 0.60, \"warmth\": 0.35, \"dominance\": 0.0, \"contract\": \"共同分享|权威排序|平等匹配|市场定价\", \"note\": \"一句话社交默契(35字内)\"}}]\n\
 }}\n\
 原则：\n\
-1. **严格按 `(QQ:纯数字)` 归属个人**：绝不把甲的外号、经历或粘贴日志串到乙头上；绝不为自己或群内同行 AI 建档{forbidden_bot_qq_clause}，也绝不把同行 AI 外号写成 {bot_name} 或人类的外号。\n\
+1. **严格按 `(QQ:纯数字)` 归属个人**：绝不把甲的外号、经历、家人（如“老X”与“小X”）或粘贴日志串到乙头上；标着 `[同行AI:...]` 的行仅作对话语境（用于理解人类回复或复读了什么），严禁为其或群内同行 AI 建档{forbidden_bot_qq_clause}，也绝不把群友 `+1` 复读同行 AI 的玩梗当成人类本人自述，或把同行 AI 外号写成 {bot_name} 或人类的外号。\n\
 2. **`profiles` 只留长期底色**：性格、常玩游戏、常用设备、作息、职业偏好与明确互称的本人稳定外号（不含物品词、泛称或一次性起哄）。不记单日流水账与过时未来计划；阶段安排锚定绝对年月；旧错被纠正时同步删改；压缩合并时不把不同游戏或对象拼歪。\n\
-3. **`notes` 只记群内独有记忆**：仅收录反复出现的群梗/黑话、群友稳定外号映射、重要共同约定或明确托付记住的事。**一律丢弃通用百科科普、食谱菜谱、攻略教程、商品评测/比价、一次性新闻八卦、开发运维/提示词/缓存/额度话题**。`topic_key` 不超过 12 字且最多含 1 个冒号，已有同主题严格复用不裂变；分类须名副其实（不把八卦标成 `科普:`、不把软件故障标成 `健康:`、不建同行 AI 主角词条、不把 {bot_name} 写成“群友”）；不确定出处/全称/副标题时不脑补。`importance` 为 1~5，5 仅留给全群高频核心黑话或用户明确托付。\n\
+3. **`notes` 宁缺毋滥（常规自动提炼默认留空 `[]`，单批最多 0~2 条）**：只记群内独有、值得跨周记住的反复群梗/黑话、群友稳定外号映射、重要共同约定或明确托付。**一律丢弃**单次游戏版本/武器评价、通用科普、食谱、攻略教程、商品/AI 模型与套餐评测比价、一次性新闻传闻、单日吃喝病痛、开发运维/提示词/缓存/额度话题。`topic_key` 不超过 12 字且最多含 1 个冒号，已有同主题严格复用不裂变；分类须名副其实（不把八卦标成 `科普:`、不把软件故障标成 `健康:`、不建同行 AI 主角词条、不把 {bot_name} 写成“群友”）；不确定出处/全称/副标题时不脑补。`importance` 为 1~5，5 仅留给全群高频核心黑话或用户明确托付。\n\
 4. **`relations`（最多 4 条）**：仅记录明显双人互动；`BOT` 严格只指标着 `(我)` 的 {bot_name} 自己，涉及同行 AI 的互动跳过不写。\n\
 5. 绝不记录邮箱/手机号等隐私，绝不出现“号主”字眼。"
         );
@@ -199,6 +199,7 @@ impl VcpClient {
             messages: &req_msgs,
             tools: None,
             tool_choice: None,
+            response_format: is_ds.then_some(ResponseFormat::json_object()),
             stream: false,
             enable_thinking: if is_ds { Some(false) } else { None },
             thinking_budget: None,
@@ -220,7 +221,7 @@ impl VcpClient {
 
         let batch = parse_distilled_memory_json(&raw).ok_or_else(|| VcpError::ParseFailed {
             context: "distill_memories",
-            preview: truncate_chars(raw.trim(), 200),
+            preview: flatten_log_preview(&raw, 200),
         })?;
         Ok((batch, usage))
     }
@@ -240,10 +241,10 @@ impl VcpClient {
         let sys = format!(
             "你是严谨的对话阶段归档助手，将下方滑出热窗的聊天压缩为一条阶段记忆胶囊，严格只输出一个合法 JSON 对象（纯水楼/表情包则 `episode` 填 `null`）：\n\
 {{\n\
-  \"episode\": {{\"summary\": \"1~2句精炼纪要(140字内)：写明具体群友聊了什么、结论是什么，以及「{bot_name}」的观点或被纠正之处\", \"keywords\": \"4~8个逗号分隔的简体中文核心实体短词（优先2~3字，严禁简繁重复及机器人别名）\"}}\n\
+  \"episode\": {{\"summary\": \"1~2句精炼纪要(140字内)：写明具体群友聊了什么、结论是什么，以及「{bot_name}」的观点或被纠正之处\", \"keywords\": \"4~8个逗号分隔的简体中文核心实体短词（以事件/游戏/产品/梗等话题词为主，人名最多2个，严禁全人名、简繁重复及机器人别名）\"}}\n\
 }}\n\
 原则：\n\
-1. **身份清晰**：只有标着 `{bot_name}(我)` 的发言才是「{bot_name}」；群友一律用第三人称写明具体昵称（不用无主语“本人/自己”）；绝不把人类群友的现实经历安到「{bot_name}」或同行 AI 头上。\n\
+1. **身份清晰**：只有标着 `{bot_name}(我)` 的发言才是「{bot_name}」，标着 `[同行AI:...]` 的是同行 AI（不是人类群友）；人类群友用具体昵称写明主语（不用无主语“本人/自己”，不给群友昵称加书名号）；绝不把人类群友或家人的现实经历安到「{bot_name}」或同行 AI 头上。\n\
 2. **忠实不拼歪**：仅在原文明确关联时绑定作品名、角色、副标题与人物，严禁把前段游戏名或评价嫁接到后段话题，也不脑补未出现的作品副标题或改写专有名词。\n\
 3. **无杂音与元注释**：不记隐私、运维/账单/缓存杂音或“号主”字眼；没发言直接总结群友讨论，不写“{bot_name}未发言/无其他AI参与”等自证套话。"
         );
@@ -261,6 +262,7 @@ impl VcpClient {
             messages: &req_msgs,
             tools: None,
             tool_choice: None,
+            response_format: is_ds.then_some(ResponseFormat::json_object()),
             stream: false,
             enable_thinking: if is_ds { Some(false) } else { None },
             thinking_budget: None,
@@ -282,7 +284,7 @@ impl VcpClient {
 
         let batch = parse_folded_episode_json(&raw).ok_or_else(|| VcpError::ParseFailed {
             context: "fold_overflow_episode",
-            preview: truncate_chars(raw.trim(), 200),
+            preview: flatten_log_preview(&raw, 200),
         })?;
         Ok((batch, usage))
     }
@@ -348,6 +350,7 @@ impl VcpClient {
             messages: &req_msgs,
             tools: None,
             tool_choice: None,
+            response_format: None,
             stream: false,
             enable_thinking: if is_ds { Some(true) } else { None },
             thinking_budget: if is_ds { Some(1500) } else { None },
@@ -367,7 +370,7 @@ impl VcpClient {
         let usage = extract_api_usage(parsed.usage);
         let batch = parse_deep_redistill_json(&raw).ok_or_else(|| VcpError::ParseFailed {
             context: "deep_redistill_memories",
-            preview: truncate_chars(raw.trim(), 200),
+            preview: flatten_log_preview(&raw, 200),
         })?;
         Ok((batch, usage))
     }
@@ -397,7 +400,7 @@ pub fn parse_deep_redistill_json(raw: &str) -> Option<DeepRedistillBatch> {
         }
     }
     warn!(
-        raw_preview = %truncate_chars(raw.trim(), 240),
+        raw_preview = %flatten_log_preview(raw, 240),
         "旗舰深度记忆重炼 JSON 解析失败"
     );
     None
@@ -438,7 +441,7 @@ pub fn parse_distilled_memory_json(raw: &str) -> Option<DistilledMemoryBatch> {
         }
     }
     warn!(
-        raw_preview = %truncate_chars(raw.trim(), 240),
+        raw_preview = %flatten_log_preview(raw, 240),
         "后台长期记忆提炼 JSON 解析失败"
     );
     None
@@ -465,27 +468,28 @@ pub fn parse_folded_episode_json(raw: &str) -> Option<FoldedEpisodeBatch> {
         }
     }
     warn!(
-        raw_preview = %truncate_chars(raw.trim(), 240),
+        raw_preview = %flatten_log_preview(raw, 240),
         "热窗溢出阶段记忆胶囊 JSON 解析失败"
     );
     None
+}
+
+fn flatten_log_preview(raw: &str, max_chars: usize) -> String {
+    let flat = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    truncate_chars(&flat, max_chars)
 }
 
 fn resolve_distill_model_name(
     configured: &str,
     base_url: &str,
     fallback_model: &str,
-    for_episode_fold: bool,
+    _for_episode_fold: bool,
 ) -> String {
     let trimmed = configured.trim();
     if !trimmed.is_empty() {
         trimmed.to_string()
     } else if is_dashscope_backend(base_url, fallback_model) {
-        if for_episode_fold {
-            "qwen3.7-flash".to_string()
-        } else {
-            "qwen3.7-plus".to_string()
-        }
+        "qwen3.7-plus".to_string()
     } else {
         fallback_model.to_string()
     }
@@ -493,10 +497,10 @@ fn resolve_distill_model_name(
 
 #[cfg(test)]
 mod tests {
-    use super::resolve_distill_model_name;
+    use super::{flatten_log_preview, resolve_distill_model_name};
 
     #[test]
-    fn dashscope_empty_distill_model_splits_plus_for_memory_and_flash_for_episode() {
+    fn dashscope_empty_distill_model_defaults_to_plus_for_memory_and_episode() {
         let ds_url = "https://dashscope.aliyuncs.com/compatible-mode";
         assert_eq!(
             resolve_distill_model_name("", ds_url, "qwen4-max", false),
@@ -504,7 +508,7 @@ mod tests {
         );
         assert_eq!(
             resolve_distill_model_name("   ", ds_url, "qwen4-max", true),
-            "qwen3.7-flash"
+            "qwen3.7-plus"
         );
         assert_eq!(
             resolve_distill_model_name("qwen3.7-flash", ds_url, "qwen4-max", false),
@@ -513,6 +517,15 @@ mod tests {
         assert_eq!(
             resolve_distill_model_name("", "https://example.com/v1", "custom-model", false),
             "custom-model"
+        );
+    }
+
+    #[test]
+    fn flatten_log_preview_collapses_multiline_json() {
+        let raw = "{\n  \"episode\": {\n    \"summary\": \"未闭合\n";
+        assert_eq!(
+            flatten_log_preview(raw, 200),
+            "{ \"episode\": { \"summary\": \"未闭合"
         );
     }
 }

@@ -484,6 +484,23 @@ pub(super) fn is_substantive_human_message(
     cleaned.trim().chars().count() > 3
 }
 
+/// 将同行 AI（`peer_bot_qq`）在群聊中的发言格式化为无 QQ 号的紧凑语境行，
+/// 既保留人类回复/复读所需的前半句语境（防主语截肢），又避免长篇百科刷屏或被误建档。
+pub(super) fn format_peer_bot_transcript_line(
+    ts: &str,
+    sender_name: &str,
+    content: &str,
+    verbose_tag: bool,
+) -> String {
+    let flat = content.split_whitespace().collect::<Vec<_>>().join(" ");
+    let snippet = crate::util::truncate_chars(&flat, 160);
+    if verbose_tag {
+        format!("[{ts}] [同行AI:{sender_name}](非人类，仅作语境): {snippet}")
+    } else {
+        format!("[{ts}] [同行AI:{sender_name}]: {snippet}")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{

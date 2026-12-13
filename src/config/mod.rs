@@ -375,7 +375,7 @@ mod tests {
         let cfg = BridgeConfig::from_env().expect("minimal env should parse");
         assert!(
             cfg.memory_distill_model.is_empty(),
-            "MEMORY_DISTILL_MODEL unset must default to empty so DashScope auto-splits plus/flash"
+            "MEMORY_DISTILL_MODEL unset must default to empty so DashScope defaults to qwen3.7-plus"
         );
         assert_eq!(cfg.jev_model, "decision-model");
         assert_eq!(

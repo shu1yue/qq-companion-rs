@@ -40,6 +40,20 @@ pub(super) struct DashScopeSearchOptions {
 }
 
 #[derive(Debug, Serialize)]
+pub(super) struct ResponseFormat {
+    #[serde(rename = "type")]
+    pub(super) kind: &'static str,
+}
+
+impl ResponseFormat {
+    pub(super) const fn json_object() -> Self {
+        Self {
+            kind: "json_object",
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
 pub(super) struct ChatCompletionRequest<'a> {
     pub(super) model: &'a str,
     pub(super) messages: &'a [ChatMessage],
@@ -47,6 +61,8 @@ pub(super) struct ChatCompletionRequest<'a> {
     pub(super) tools: Option<&'a [Value]>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) tool_choice: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) response_format: Option<ResponseFormat>,
     pub(super) stream: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(super) enable_thinking: Option<bool>,

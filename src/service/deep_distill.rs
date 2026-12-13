@@ -1,4 +1,4 @@
-use super::heuristics::is_invalid_non_alias_note;
+use super::heuristics::{format_peer_bot_transcript_line, is_invalid_non_alias_note};
 use super::memory_guard::{
     is_blocked_note_fields, is_blocked_profile_fields, is_invalid_alias_note,
     normalize_summary_for_similarity, record_accepted_profile_in_place, sanitize_combined_aliases,
@@ -275,7 +275,7 @@ impl BridgeService {
                     let offset = local_fixed_offset(self.cfg.timezone_offset_hours);
                     let msg_lines = rows
                         .iter()
-                        .filter(|r| r.is_bot_self || (!self.cfg.peer_bot_qq.contains(&r.sender_id) && !self.cfg.blocked_bot_qq.contains(&r.sender_id)))
+                        .filter(|r| r.is_bot_self || !self.cfg.blocked_bot_qq.contains(&r.sender_id))
                         .map(|r| {
                             let t = offset
                                 .timestamp_opt(r.timestamp, 0)
@@ -284,6 +284,8 @@ impl BridgeService {
                                 .unwrap_or_else(|| "--".to_string());
                             if r.is_bot_self {
                                 format!("[{t}] {bot_name}(我): {}", r.content)
+                            } else if self.cfg.peer_bot_qq.contains(&r.sender_id) {
+                                format_peer_bot_transcript_line(&t, &r.sender_name, &r.content, true)
                             } else {
                                 format!("[{t}] {}(QQ:{}): {}", r.sender_name, r.sender_id, r.content)
                             }

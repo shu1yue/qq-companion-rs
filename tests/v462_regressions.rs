@@ -3417,17 +3417,21 @@ async fn test_v116_presend_yield_when_sender_follows_photo_with_at_peer_bot() {
     );
 }
 
-/// v1.1.8 回归验收：
-/// 后台长期记忆蒸馏拼装群聊 transcript 时，必须从数据源头剔除同行 Bot（`peer_bot_qq`）与屏蔽 Bot（`blocked_bot_qq`）
-/// 的发言正文，同时保留人类群友原话并正常推进蒸馏水位线。
+/// v1.1.10 回归验收：
+/// 后台长期记忆蒸馏拼装群聊 transcript 时：
+/// 1) 保留同行 Bot（`peer_bot_qq`）发言作为 `[同行AI:名字](非人类，仅作语境)` 上下文（不附 QQ 号且截断长文），避免人类回复/复读时主语截肢；
+/// 2) 彻底剔除屏蔽 Bot（`blocked_bot_qq`）指令噪音；
+/// 3) 保留人类群友原话，并对 DashScope 后端附带 `response_format={"type":"json_object"}`。
 #[tokio::test]
-async fn test_v118_distill_excludes_peer_bot_messages_from_transcript() {
+async fn test_v1110_distill_tags_peer_bot_context_and_drops_blocked_bot() {
     let tmp = TempDir::new().unwrap();
     let grp_vcp = MockVcpState::new(r#"{"profiles":[],"notes":[],"relations":[]}"#);
     let priv_url = spawn_mock_vcp(MockVcpState::new("ok")).await;
     let grp_url = spawn_mock_vcp(grp_vcp.clone()).await;
 
     let mut cfg = make_test_config(&tmp, priv_url, grp_url);
+    cfg.vcp_group_agent = "qwen4-max".to_string();
+    cfg.memory_distill_model = String::new();
     cfg.enable_long_term_memory = true;
     cfg.memory_distill_batch_size = 2;
     cfg.memory_distill_min_interval_secs = 0;
@@ -3453,21 +3457,28 @@ async fn test_v118_distill_excludes_peer_bot_messages_from_transcript() {
 
     ws.send_event(json!({
         "post_type": "message", "message_type": "group", "group_id": 70001,
-        "message_id": "v118_h1", "user_id": 20001, "time": t0,
+        "message_id": "v1110_h1", "user_id": 20001, "time": t0,
         "sender": { "card": "阿甲" },
         "message": [{ "type": "text", "data": { "text": "我最近在玩动作新游，手感挺不错的" } }]
     }));
     fake_now.store(t0 + 2, Ordering::SeqCst);
     ws.send_event(json!({
         "post_type": "message", "message_type": "group", "group_id": 70001,
-        "message_id": "v118_peer", "user_id": 77777, "time": t0 + 2,
+        "message_id": "v1110_peer", "user_id": 77777, "time": t0 + 2,
         "sender": { "card": "PeerBot" },
-        "message": [{ "type": "text", "data": { "text": "通用菜谱科普：200度烘烤25分钟铺调料" } }]
+        "message": [{ "type": "text", "data": { "text": "哈哈这波折扣确实香" } }]
+    }));
+    fake_now.store(t0 + 3, Ordering::SeqCst);
+    ws.send_event(json!({
+        "post_type": "message", "message_type": "group", "group_id": 70001,
+        "message_id": "v1110_blocked", "user_id": 99999, "time": t0 + 3,
+        "sender": { "card": "QueryBot" },
+        "message": [{ "type": "text", "data": { "text": "请先绑定游戏账号发送help查看文档" } }]
     }));
     fake_now.store(t0 + 4, Ordering::SeqCst);
     ws.send_event(json!({
         "post_type": "message", "message_type": "group", "group_id": 70001,
-        "message_id": "v118_h2", "user_id": 20002, "time": t0 + 4,
+        "message_id": "v1110_h2", "user_id": 20002, "time": t0 + 4,
         "sender": { "card": "阿乙" },
         "message": [{ "type": "text", "data": { "text": "周末一起联机打副本呀，我晚上八点在线" } }]
     }));
@@ -3480,11 +3491,21 @@ async fn test_v118_distill_excludes_peer_bot_messages_from_transcript() {
     }
     assert_eq!(grp_vcp.call_count(), 1, "两条有效人类消息应触发 1 次后台蒸馏");
     let req = grp_vcp.last_request().unwrap();
+    assert_eq!(req["model"], "qwen3.7-plus");
+    assert_eq!(req["response_format"]["type"], "json_object");
     let user_txt = req["messages"][1]["content"].as_str().unwrap_or("");
     assert!(user_txt.contains("动作新游") && user_txt.contains("晚上八点在线"), "人类原话必须保留: {user_txt}");
     assert!(
-        !user_txt.contains("通用菜谱科普") && !user_txt.contains("77777") && !user_txt.contains("PeerBot"),
-        "同行 Bot 正文必须从长期记忆蒸馏输入源头彻底剔除: {user_txt}"
+        user_txt.contains("[同行AI:PeerBot](非人类，仅作语境): 哈哈这波折扣确实香"),
+        "同行 Bot 应以脱敏语境标签保留以防主语截肢: {user_txt}"
+    );
+    assert!(
+        !user_txt.contains("77777"),
+        "同行 Bot 语境行绝不可暴露 QQ 号以防被建档: {user_txt}"
+    );
+    assert!(
+        !user_txt.contains("99999") && !user_txt.contains("QueryBot") && !user_txt.contains("绑定游戏账号"),
+        "屏蔽 Bot 指令噪音必须彻底剔除: {user_txt}"
     );
 }
 

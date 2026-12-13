@@ -1,5 +1,6 @@
 use super::heuristics::{
-    contains_banned_owner_label, contains_pii, is_memory_meta_chatter, is_substantive_human_message,
+    contains_banned_owner_label, contains_pii, format_peer_bot_transcript_line,
+    is_memory_meta_chatter, is_substantive_human_message,
 };
 use super::memory_guard::{
     split_alias_tokens, PEER_BOT_RESERVED_ALIASES, SELF_BOT_RESERVED_ALIASES,
@@ -22,6 +23,7 @@ const EPISODE_OPS_NOISE_KEYWORDS: &[&str] = &[
     "显式缓存", "bridge层", "system prompt",
 ];
 const MAX_EPISODE_KEYWORDS: usize = 8;
+const MAX_EPISODE_PERSON_KEYWORDS: usize = 2;
 
 const MIN_SUBSTANTIVE_MSGS_FOR_EPISODE_FOLD: usize = 4;
 const MIN_SUBSTANTIVE_MSGS_NO_BOT_GROUP_FOLD: usize = 8;
@@ -116,6 +118,19 @@ impl BridgeService {
                     Ok((folded, usage)) => {
                         let _ = svc.store.record_distill_usage(&usage, now_ts);
                         let dyn_peer_names = svc.resolve_dyn_peer_names(&scope);
+                        let known_human_names: HashSet<String> = svc
+                            .store
+                            .list_memory_profiles(&scope)
+                            .unwrap_or_default()
+                            .into_iter()
+                            .flat_map(|p| {
+                                let mut names = vec![p.display_name];
+                                names.extend(split_alias_tokens(&p.aliases).map(str::to_string));
+                                names
+                            })
+                            .map(|n| n.trim().to_ascii_lowercase())
+                            .filter(|n| !n.is_empty())
+                            .collect();
                         let (ep_summary, ep_kw) = folded
                             .episode
                             .filter(|ep| {
@@ -129,14 +144,15 @@ impl BridgeService {
                                     && !is_memory_meta_chatter(&ep.keywords)
                             })
                             .map(|ep| {
+                                let sanitized_kw = sanitize_episode_keywords(
+                                    &ep.keywords,
+                                    &bot_name,
+                                    &svc.cfg.bot_aliases,
+                                    &dyn_peer_names,
+                                );
                                 (
                                     sanitize_episode_summary(&ep.summary, &bot_name),
-                                    sanitize_episode_keywords(
-                                        &ep.keywords,
-                                        &bot_name,
-                                        &svc.cfg.bot_aliases,
-                                        &dyn_peer_names,
-                                    ),
+                                    cap_episode_person_keywords(&sanitized_kw, &known_human_names),
                                 )
                             })
                             .unwrap_or_default();
@@ -242,6 +258,7 @@ impl BridgeService {
                 .collect();
             let text = rows
                 .iter()
+                .filter(|r| r.is_bot_self || !self.cfg.blocked_bot_qq.contains(&r.sender_id))
                 .map(|r| {
                     let ts = offset
                         .timestamp_opt(r.timestamp, 0)
@@ -250,6 +267,8 @@ impl BridgeService {
                         .unwrap_or_else(|| "--:--:--".to_string());
                     if r.is_bot_self {
                         format!("[{ts}] {bot_name}(我): {}", r.content)
+                    } else if self.cfg.peer_bot_qq.contains(&r.sender_id) {
+                        format_peer_bot_transcript_line(&ts, &r.sender_name, &r.content, false)
                     } else if let Some(alias) = primary_aliases
                         .get(&r.sender_id)
                         .filter(|a| !r.sender_name.contains(a.as_str()))
@@ -487,4 +506,56 @@ pub(super) fn sanitize_episode_keywords(
     };
     out.truncate(MAX_EPISODE_KEYWORDS);
     out.join(",")
+}
+
+/// 阶段胶囊关键词防“人名挤占”：
+/// 当存在非人名实体话题词时，优先保留话题词并将已知群友名/外号上限收在 2 个；
+/// 若整组全是人名则原样保留（不清空）。
+pub(super) fn cap_episode_person_keywords(
+    sanitized: &str,
+    known_human_names: &HashSet<String>,
+) -> String {
+    if sanitized.trim().is_empty() || known_human_names.is_empty() {
+        return sanitized.to_string();
+    }
+    let mut topics: Vec<&str> = Vec::new();
+    let mut persons: Vec<&str> = Vec::new();
+    for tok in split_alias_tokens(sanitized) {
+        let low = tok.to_ascii_lowercase();
+        if known_human_names.contains(&low) {
+            persons.push(tok);
+        } else {
+            topics.push(tok);
+        }
+    }
+    if topics.is_empty() {
+        return sanitized.to_string();
+    }
+    persons.truncate(MAX_EPISODE_PERSON_KEYWORDS);
+    topics.extend(persons);
+    topics.truncate(MAX_EPISODE_KEYWORDS);
+    topics.join(",")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::cap_episode_person_keywords;
+    use std::collections::HashSet;
+
+    #[test]
+    fn cap_episode_person_keywords_prioritizes_topics_and_caps_names() {
+        let humans: HashSet<String> = ["阿甲", "阿乙", "阿丙", "阿丁", "阿戊"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        assert_eq!(
+            cap_episode_person_keywords("阿甲,阿乙,地暖,阿丙,阿丁,椰子水,冬游", &humans),
+            "地暖,椰子水,冬游,阿甲,阿乙"
+        );
+        assert_eq!(
+            cap_episode_person_keywords("阿甲,阿乙,阿丙,阿丁", &humans),
+            "阿甲,阿乙,阿丙,阿丁",
+            "无话题词时不清空原关键词"
+        );
+    }
 }

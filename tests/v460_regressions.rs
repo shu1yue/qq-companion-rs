@@ -169,8 +169,12 @@ async fn test_v460_three_tier_memory_chunked_window_and_cache_invariance() {
         .collect();
     assert_eq!(fold_reqs.len(), 1, "热窗超 max=10 裁切时应自动触发 1 次阶段胶囊折叠");
     assert_eq!(
-        fold_reqs[0]["model"], "qwen3.7-flash",
-        "阶段胶囊折叠默认应走极省钱的 qwen3.7-flash"
+        fold_reqs[0]["model"], "qwen3.7-plus",
+        "阶段胶囊折叠默认应走更稳的 qwen3.7-plus 以免跨话题缝合幻觉"
+    );
+    assert_eq!(
+        fold_reqs[0]["response_format"]["type"], "json_object",
+        "DashScope 阶段胶囊折叠应启用 json_object 结构化输出防解析失败"
     );
 
     let ctx_state = store.get_context_state("group_70001").unwrap();
