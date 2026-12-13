@@ -3509,6 +3509,192 @@ async fn test_v1110_distill_tags_peer_bot_context_and_drops_blocked_bot() {
     );
 }
 
+/// v1.1.11 第一波硬伤清零回归验收：
+/// 1) P0-3：先发文字提问、后补发纯图（以及先图后文）合并后，必须完整保留原始提问正文与图片，绝不被末条空文本覆盖成“随口点评图片”；
+/// 2) P0-2：深度重炼替代笔记未通过护栏时，严禁提前删掉被合并的原正常旧笔记；
+/// 3) P0-1 & P1-8：常规蒸馏新建档案严格限定本批真实人类发言者，非本批陌生数字 ID 被拦截，合法档案与游标原子落盘。
+#[tokio::test]
+async fn test_v1111_wave1_text_then_image_deep_redistill_guard_and_speaker_constraint() {
+    let tmp = TempDir::new().unwrap();
+    let img_url = spawn_mock_png_server("/v1111_cfg.png").await;
+    let grp_vcp = MockVcpState::new("收到啦");
+    let priv_url = spawn_mock_vcp(MockVcpState::new("ok")).await;
+    let grp_url = spawn_mock_vcp(grp_vcp.clone()).await;
+
+    let mut cfg = make_test_config(&tmp, priv_url, grp_url);
+    cfg.enable_image = true;
+    cfg.enable_long_term_memory = true;
+    cfg.memory_distill_batch_size = 2;
+    cfg.memory_distill_min_interval_secs = 0;
+    cfg.group_debounce_ms = 220;
+    cfg.user_cooldown_seconds = 0;
+    cfg.random_reply_rate = 0.0;
+    cfg.owner_qq = "20001".to_string();
+
+    let store = Store::open(&cfg.data_dir, cfg.timezone_offset_hours).unwrap();
+    let t0 = 1_776_000_000i64;
+    let fake_now = Arc::new(AtomicI64::new(t0));
+    let clock = fake_now.clone();
+    let svc = BridgeService::new(cfg.clone(), store.clone())
+        .unwrap()
+        .with_test_hooks(
+            Arc::new(move || clock.load(Ordering::SeqCst)),
+            Arc::new(|_| Some(0.99)),
+            Duration::from_secs(2),
+        );
+    let addr = spawn_bridge(svc).await;
+    let mut ws = connect_test_ws(addr, &cfg.onebot_token, 10180).await;
+
+    // A1) 先发文字提问，紧接着补发纯截图 -> 提问正文和原图必须同时送达主脑
+    grp_vcp.enqueue_reply("这个配置里的超时设小了");
+    ws.send_event(json!({
+        "post_type": "message", "message_type": "group", "group_id": 70001,
+        "message_id": "v1111_q1", "user_id": 20001, "time": t0,
+        "sender": { "card": "阿甲" },
+        "message": [
+            { "type": "at", "data": { "qq": "10001" } },
+            { "type": "text", "data": { "text": " 这个配置哪里有问题？" } }
+        ]
+    }));
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    ws.send_event(json!({
+        "post_type": "message", "message_type": "group", "group_id": 70001,
+        "message_id": "v1111_img1", "user_id": 20001, "time": t0 + 1,
+        "sender": { "card": "阿甲" },
+        "message": [{ "type": "image", "data": { "url": img_url, "subType": 0 } }]
+    }));
+    let out1 = ws.recv_outbound().await;
+    assert!(out1.to_string().contains("超时设小了"), "应正常回复图文合并批次: {out1}");
+    let req1_str = grp_vcp.last_request().unwrap().to_string();
+    assert!(
+        req1_str.contains("这个配置哪里有问题"),
+        "先发文字后补图绝不可丢掉原始提问: {req1_str}"
+    );
+    assert!(
+        req1_str.contains("data:image/png;base64,") && !req1_str.contains("随口回一句即可，不必描述画面"),
+        "合并批次应带原图且不得降级为纯图随口点评: {req1_str}"
+    );
+
+    // A2) 反序：先发纯截图，紧接着补发 @文字提问 -> 同样完整保留提问与原图
+    fake_now.store(t0 + 20, Ordering::SeqCst);
+    grp_vcp.enqueue_reply("参数没问题");
+    ws.send_event(json!({
+        "post_type": "message", "message_type": "group", "group_id": 70001,
+        "message_id": "v1111_img2", "user_id": 20002, "time": t0 + 20,
+        "sender": { "card": "阿乙" },
+        "message": [{ "type": "image", "data": { "url": img_url, "subType": 0 } }]
+    }));
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    ws.send_event(json!({
+        "post_type": "message", "message_type": "group", "group_id": 70001,
+        "message_id": "v1111_q2", "user_id": 20002, "time": t0 + 21,
+        "sender": { "card": "阿乙" },
+        "message": [
+            { "type": "at", "data": { "qq": "10001" } },
+            { "type": "text", "data": { "text": " 帮看这张图参数对不对" } }
+        ]
+    }));
+    let out2 = ws.recv_outbound().await;
+    assert!(out2.to_string().contains("参数没问题"), "先图后文应正常回复: {out2}");
+    let req2_str = grp_vcp.last_request().unwrap().to_string();
+    assert!(
+        req2_str.contains("帮看这张图参数对不对") && req2_str.contains("data:image/png;base64,"),
+        "先图后文必须保留正文与原图: {req2_str}"
+    );
+
+    // B) P0-2：深度重炼替代笔记未通过护栏时，被合并的原正常旧笔记必须完整保留
+    let scope = "group_70001";
+    store
+        .upsert_memory_note(scope, "黑话:旧A", "群友常用黑话旧A的正常释义", "旧A,黑话", 4, t0)
+        .unwrap();
+    store
+        .upsert_memory_note(scope, "群梗:旧B", "群友常用群梗旧B的正常释义", "旧B,群梗", 4, t0)
+        .unwrap();
+    fake_now.store(t0 + 40, Ordering::SeqCst);
+    grp_vcp.enqueue_reply(
+        &json!({
+            "profiles": [],
+            "notes": [
+                {
+                    "topic_key": "黑话:合并后",
+                    "content": "含敏感邮箱 test.leak@example.com 触发护栏拦截",
+                    "keywords": "合并",
+                    "importance": 4
+                }
+            ],
+            "delete_note_keys": ["黑话:旧A", "群梗:旧B"]
+        })
+        .to_string(),
+    );
+    ws.send_event(json!({
+        "post_type": "message", "message_type": "group", "group_id": 70001,
+        "message_id": "v1111_deep", "user_id": 20001, "time": t0 + 40,
+        "sender": { "card": "阿甲" },
+        "message": "/重炼记忆"
+    }));
+    let ack = ws.recv_outbound().await;
+    assert!(ack.to_string().contains("深度记忆重炼"), "应收到重炼受理回执: {ack}");
+    let report = ws.recv_outbound().await;
+    assert!(report.to_string().contains("删除") || report.to_string().contains("清理"), "应收到重炼完成汇报: {report}");
+    let kept_keys: Vec<String> = store
+        .list_memory_notes(scope)
+        .unwrap()
+        .into_iter()
+        .map(|n| n.topic_key)
+        .collect();
+    assert!(
+        kept_keys.iter().any(|k| k == "黑话:旧A") && kept_keys.iter().any(|k| k == "群梗:旧B"),
+        "替代笔记未通过护栏时绝不可提前删除原正常旧笔记: {kept_keys:?}"
+    );
+    assert!(
+        !kept_keys.iter().any(|k| k == "黑话:合并后"),
+        "含 PII 的违规替代笔记不得写入: {kept_keys:?}"
+    );
+
+    // C) P0-1 & P1-8：常规蒸馏新建档案仅限本批真实人类发言者，拦截未发言的陌生数字 QQ
+    fake_now.store(t0 + 100, Ordering::SeqCst);
+    let calls_before = grp_vcp.call_count();
+    grp_vcp.enqueue_reply(
+        &json!({
+            "profiles": [
+                { "user_id": "20001", "display_name": "阿甲", "aliases": "甲哥", "summary": "爱折腾配置，相处印象：熟人" },
+                { "user_id": "888888", "display_name": "路人甲", "aliases": "", "summary": "截图中出现的陌生账号，绝不应新建档案" }
+            ],
+            "notes": [],
+            "relations": []
+        })
+        .to_string(),
+    );
+    ws.send_event(json!({
+        "post_type": "message", "message_type": "group", "group_id": 70001,
+        "message_id": "v1111_d1", "user_id": 20001, "time": t0 + 100,
+        "sender": { "card": "阿甲" },
+        "message": "我最近又换了新路由器，折腾了一晚上配置"
+    }));
+    ws.send_event(json!({
+        "post_type": "message", "message_type": "group", "group_id": 70001,
+        "message_id": "v1111_d2", "user_id": 20001, "time": t0 + 102,
+        "sender": { "card": "阿甲" },
+        "message": "刚才截图里有个陌生号 888888 别理他"
+    }));
+    for _ in 0..40 {
+        if grp_vcp.call_count() > calls_before {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let profiles = store.list_memory_profiles(scope).unwrap();
+    assert!(
+        profiles.iter().any(|p| p.user_id == "20001"),
+        "本批真实发言人 20001 应正常落盘: {profiles:?}"
+    );
+    assert!(
+        !profiles.iter().any(|p| p.user_id == "888888"),
+        "未在本批发言且无历史档案的陌生数字 QQ 888888 必须被拦截: {profiles:?}"
+    );
+}
+
 
 
 

@@ -4,8 +4,8 @@ mod qq;
 mod registry;
 
 pub use registry::{
-    extract_bili_ref, extract_media_id_token, format_video_duration, BiliRef, BiliVideoMeta,
-    MediaRegistry, MediaTarget, RegisteredMedia, VideoInspectOutput,
+    extract_bili_ref, extract_media_id_token, format_video_duration, max_media_seq_in_text,
+    BiliRef, BiliVideoMeta, MediaRegistry, MediaTarget, RegisteredMedia, VideoInspectOutput,
 };
 
 use crate::config::BridgeConfig;
@@ -330,18 +330,18 @@ impl VideoRelayClient {
             "bili_audio_videoshot" => "长视频听画速记（完整音轨+官方关键帧雪碧图）",
             _ => "长视频纯音轨听记（完整语音内容，无画面细节）",
         };
-        let formatted = format!(
-            "【B站视频 {}（{}）· {mode_label}】\n标题：{}（UP：{}，时长：{}）\n{}",
+        let cache_body = format!(
+            "【B站视频 {} · {mode_label}】\n标题：{}（UP：{}，时长：{}）\n{}",
             meta.bvid,
-            media_id,
             meta.title,
             meta.owner_name,
             format_video_duration(meta.duration_secs),
             raw_notes.trim()
         );
+        let formatted = rebind_cached_media_id(media_id, &cache_body);
         if allow_global_cache {
             if let Some(st) = store {
-                let _ = st.upsert_cached_video_note(&cache_key, &meta.title, &formatted, now_ts);
+                let _ = st.upsert_cached_video_note(&cache_key, &meta.title, &cache_body, now_ts);
             }
         }
         let latency_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -486,11 +486,12 @@ impl VideoRelayClient {
         if let Some(ref mut g) = quota_guard {
             g.commit();
         }
-        let formatted = format!("【QQ视频（{media_id}）· 完整音画速记】\n{}", raw_notes.trim());
+        let cache_body = format!("【QQ视频 · 完整音画速记】\n{}", raw_notes.trim());
+        let formatted = rebind_cached_media_id(media_id, &cache_body);
         if allow_global_cache {
             if let Some(ck) = cache_key.as_deref() {
                 if let Some(st) = store {
-                    let _ = st.upsert_cached_video_note(ck, "QQ视频", &formatted, now_ts);
+                    let _ = st.upsert_cached_video_note(ck, "QQ视频", &cache_body, now_ts);
                 }
             }
         }
@@ -526,9 +527,32 @@ fn build_cached_output(media_id: &str, summary: String, t0: Instant) -> VideoIns
         media_id: media_id.to_string(),
         mode: "cache",
         from_cache: true,
-        formatted_text: summary,
+        formatted_text: rebind_cached_media_id(media_id, &summary),
         usage: VcpUsage::default(),
         latency_ms: t0.elapsed().as_secs_f64() * 1000.0,
+    }
+}
+
+/// 将全局跨群视频缓存正文按本次会话真实的 `media_id` 重新绑定标题头（兼容新旧缓存格式，防止旧会话 `M1` 串号）。
+fn rebind_cached_media_id(media_id: &str, summary: &str) -> String {
+    let mut lines = summary.splitn(2, '\n');
+    let first = lines.next().unwrap_or("");
+    let rest = lines.next();
+    let mut head = first.to_string();
+    if let Some(p_start) = head.find("（M") {
+        if let Some(rel_end) = head[p_start + "（M".len()..].find('）') {
+            let digits = &head[p_start + "（M".len()..p_start + "（M".len() + rel_end];
+            if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+                let end = p_start + "（M".len() + rel_end + '）'.len_utf8();
+                head.replace_range(p_start..end, &format!("（{media_id}）"));
+            }
+        }
+    } else if let Some(dot_pos) = head.find(" · ") {
+        head.replace_range(dot_pos..dot_pos + " · ".len(), &format!("（{media_id}）· "));
+    }
+    match rest {
+        Some(tail) => format!("{head}\n{tail}"),
+        None => head,
     }
 }
 
@@ -548,5 +572,24 @@ fn reserve_quota_fail_closed<'a>(
         Ok(Some(VideoQuotaGuard::new(Some(st), now_ts, true)))
     } else {
         Ok(None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::rebind_cached_media_id;
+
+    #[test]
+    fn rebind_cached_media_id_updates_new_and_legacy_headers() {
+        let new_fmt = "【B站视频 BV1xx · 完整音画速记】\n正文内容";
+        assert_eq!(
+            rebind_cached_media_id("M5", new_fmt),
+            "【B站视频 BV1xx（M5）· 完整音画速记】\n正文内容"
+        );
+        let legacy_fmt = "【QQ视频（M1）· 完整音画速记】\n正文内容";
+        assert_eq!(
+            rebind_cached_media_id("M7", legacy_fmt),
+            "【QQ视频（M7）· 完整音画速记】\n正文内容"
+        );
     }
 }

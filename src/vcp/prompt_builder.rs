@@ -76,9 +76,14 @@ fn build_user_content(
 fn format_video_section(relayed_video_notes: Option<&str>) -> String {
     relayed_video_notes
         .map(|v| {
-            format!(
-                "\n\n【附带视频音画速记（你已通过多模态完整看过/听过该视频内容，请像亲眼看过视频的老群友一样直接自然聊看法，绝不要提及“速记/副驾/Omni/转写”等后台词；若标注为长视频纯音轨听记或仅元数据，则绝不要编造没看到的纯视觉画面细节；遇到二创/鬼畜/音效替换视频，未在速记中明确听出原话时严禁自行脑补经典台词硬套）】\n{v}"
-            )
+            let header = if v.contains("前置拉取失败") || v.contains("分析失败") {
+                "【附带视频拉取状态（本次未能读取视频音画内容，仅限基于已知标题/简介自然回复，严禁编造未看过的画面或对白）】"
+            } else if v.contains("纯音轨听记") || v.contains("仅元数据") {
+                "【附带视频速记（仅含下方标明的音频或元数据信息，请自然聊看法，绝不提及“速记/副驾/Omni/转写”等后台词，也绝不编造未看到的纯视觉画面细节）】"
+            } else {
+                "【附带视频音画速记（你已看过/听过下方视频内容，请像亲眼看过视频的老群友一样自然聊看法，绝不要提及“速记/副驾/Omni/转写”等后台词；遇到二创/鬼畜/音效替换视频，未在速记中明确听出原话时严禁脑补经典台词硬套）】"
+            };
+            format!("\n\n{header}\n{v}")
         })
         .unwrap_or_default()
 }
@@ -464,7 +469,7 @@ fn build_speaker_identity_note(
 
 #[cfg(test)]
 mod tests {
-    use super::split_group_context_for_cache;
+    use super::{format_video_section, split_group_context_for_cache};
 
     #[test]
     fn split_group_context_for_cache_stays_byte_identical_across_sub_strides() {
@@ -512,5 +517,19 @@ mod tests {
         );
         assert_eq!(tail, "[18:00:40] 群友40(QQ:200040): 最后一条");
         assert_eq!(format!("{prefix}\n{tail}"), full);
+    }
+
+    #[test]
+    fn format_video_section_distinguishes_failed_audio_and_full_modes() {
+        let failed = format_video_section(Some("（该视频音画前置拉取失败：超时）"));
+        assert!(failed.contains("未能读取视频音画内容"));
+        assert!(!failed.contains("看过/听过"));
+
+        let audio = format_video_section(Some("【B站视频 BV1xx（M1）· 长视频纯音轨听记】\n内容"));
+        assert!(audio.contains("音频或元数据信息"));
+        assert!(!audio.contains("看过/听过"));
+
+        let full = format_video_section(Some("【B站视频 BV1xx（M1）· 完整音画速记】\n内容"));
+        assert!(full.contains("你已看过/听过下方视频内容"));
     }
 }

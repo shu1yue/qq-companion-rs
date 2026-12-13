@@ -87,14 +87,13 @@ impl BridgeService {
         };
 
         // 在配额预占之后、紧邻 Layer 1 记忆装配处快照热窗上下文，确保 Layer 1 与 Layer 2 看到同一热窗边界
-        let effective_group_ctx = match msg.group_id.as_deref() {
-            Some(gid) => Some(self.buffer.format_for_prompt_excluding(
+        let effective_group_ctx = msg.group_id.as_deref().map(|gid| {
+            self.buffer.format_for_prompt_excluding(
                 gid,
                 self.cfg.group_window_max,
                 &batch.coalesced_msg_ids,
-            )),
-            None => batch.prior_group_context.clone(),
-        };
+            )
+        });
 
         self.run_model_and_finalize(
             &msg,
@@ -467,14 +466,16 @@ impl BridgeService {
             .iter()
             .map(String::as_str)
             .map(str::trim)
-            .filter(|l| {
-                !l.is_empty()
-                    && !matches!(
-                        *l,
-                        "[图片]" | "[语音]" | "[表情包]" | "[视频]" | "[图片][语音]"
-                    )
-            })
+            .filter(|l| !super::heuristics::is_media_placeholder_line(l))
             .collect();
+        let single_base_text = if !msg.text.trim().is_empty() {
+            msg.text.trim()
+        } else if non_placeholder_lines.len() == 1 {
+            // 先发文字问题、后补纯图/纯语音时，保留批次中唯一的有效文字（防止被末条空文本覆盖丢失原问题）
+            non_placeholder_lines[0]
+        } else {
+            ""
+        };
         let mut effective_text = if non_placeholder_lines.len() > 1 {
             if msg.scene == Scene::Private {
                 // 私聊连发直接换行拼接，绝不塞“该群友...挑最核心的一点回”污染私聊回复与 private_turns
@@ -501,14 +502,16 @@ impl BridgeService {
                     format!("@{resolved}")
                 })
                 .collect();
-            if msg.text.trim().is_empty() {
+            if single_base_text.is_empty() {
                 format!("[对 {} 说]", at_names.join(" "))
             } else if msg.mention_bot {
                 // 句中已原位保留 @称呼 时，不再在句首误贴 [对 @... 说]
-                msg.text.trim().to_string()
+                single_base_text.to_string()
             } else {
-                format!("[对 {} 说] {}", at_names.join(" "), msg.text.trim())
+                format!("[对 {} 说] {single_base_text}", at_names.join(" "))
             }
+        } else if !single_base_text.is_empty() {
+            single_base_text.to_string()
         } else {
             msg.text.clone()
         };

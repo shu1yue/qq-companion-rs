@@ -334,6 +334,14 @@ impl GroupContextBuffer {
         }
     }
 
+    pub fn followup_generation(&self, group_id: &str) -> u64 {
+        let guard = lock_unpoisoned(&self.followup);
+        guard
+            .get(group_id)
+            .map(|st| st.followup_generation)
+            .unwrap_or(0)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn record_bot_reply(
         &self,
@@ -368,9 +376,11 @@ impl GroupContextBuffer {
             st.max_turns = max_turns;
             st.window_opened_by_mention = false;
             st.last_partner_id.clear();
+            st.followup_generation = st.followup_generation.wrapping_add(1);
             return;
         }
 
+        st.followup_generation = st.followup_generation.wrapping_add(1);
         st.last_partner_id = partner_sender_id.to_string();
         if trigger == TriggerKind::GroupFollowUp && in_existing_followup {
             st.turns_used = st.turns_used.saturating_add(1);
@@ -412,6 +422,48 @@ impl GroupContextBuffer {
             st.active_until_ts = 0;
             st.turns_used = 0;
             st.last_partner_id.clear();
+            st.followup_generation = st.followup_generation.wrapping_add(1);
         }
+    }
+
+    /// 仅当跟进窗口代数与快照一致时才关闭窗口，防止旧异步 Jev 收尾判定误关另一位群友刚建立的新对话窗口。
+    pub fn record_followup_silent_if_generation(&self, group_id: &str, expected_gen: u64) -> bool {
+        let mut guard = lock_unpoisoned(&self.followup);
+        if let Some(st) = guard.get_mut(group_id) {
+            if st.followup_generation == expected_gen {
+                st.active_until_ts = 0;
+                st.turns_used = 0;
+                st.last_partner_id.clear();
+                st.followup_generation = st.followup_generation.wrapping_add(1);
+                return true;
+            }
+        }
+        false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn followup_generation_blocks_stale_silent_close() {
+        let buf = GroupContextBuffer::new(30, 120, 8, "伴侣");
+        buf.record_bot_reply(
+            "g1", "user_a", &["m1".into()], 100, 60, 2, 45, TriggerKind::GroupMention, true, false,
+        );
+        let gen_a = buf.followup_generation("g1");
+        buf.record_bot_reply(
+            "g1", "user_b", &["m2".into()], 105, 60, 2, 45, TriggerKind::GroupMention, true, false,
+        );
+        let gen_b = buf.followup_generation("g1");
+        assert_ne!(gen_a, gen_b);
+        assert!(
+            !buf.record_followup_silent_if_generation("g1", gen_a),
+            "旧 Jev 收尾判定不得误关新建立的对话窗口"
+        );
+        assert_eq!(buf.followup_partner_id("g1", 110).as_deref(), Some("user_b"));
+        assert!(buf.record_followup_silent_if_generation("g1", gen_b));
+        assert!(buf.followup_partner_id("g1", 110).is_none());
     }
 }

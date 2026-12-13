@@ -18,6 +18,7 @@ struct AirGateContext {
     followup_partner: Option<String>,
     followup_is_mention_win: bool,
     followup_was_active: bool,
+    followup_generation: u64,
 }
 
 impl BridgeService {
@@ -32,11 +33,16 @@ impl BridgeService {
         }
         let ctx = self.collect_air_gate_context(&gid, step_ts);
 
+        let has_non_placeholder_text = !entry.latest_msg.text.trim().is_empty()
+            || entry
+                .coalesced_lines
+                .iter()
+                .any(|l| !super::heuristics::is_media_placeholder_line(l));
         let is_pure_photo_only = !entry.latest_msg.is_pure_forward
             && self.cfg.enable_image
             && entry.merged_images.iter().any(|m| !m.is_sticker)
             && !entry.has_voice_record
-            && entry.latest_msg.text.trim().is_empty();
+            && !has_non_placeholder_text;
         if !ctx.followup_was_active
             && !entry.latest_msg.name_matched
             && !entry.is_peer_bot
@@ -144,6 +150,7 @@ impl BridgeService {
             followup_prob,
             followup_partner: self.buffer.followup_partner_id(gid, step_ts),
             followup_is_mention_win: self.buffer.followup_opened_by_mention(gid, step_ts),
+            followup_generation: self.buffer.followup_generation(gid),
         }
     }
 
@@ -190,13 +197,7 @@ impl BridgeService {
                 None,
                 step_ts,
             );
-            let prior_ctx = self.buffer.format_for_prompt_excluding(
-                gid,
-                self.cfg.group_window_max,
-                &entry.coalesced_msg_ids,
-            );
             let batch = DispatchedBatch {
-                prior_group_context: Some(prior_ctx),
                 latest_msg: msg,
                 trigger: TriggerKind::GroupRandom,
                 jev_approved: true,
@@ -354,13 +355,7 @@ impl BridgeService {
             }
         };
 
-        let full_prior_ctx = self.buffer.format_for_prompt_excluding(
-            gid,
-            self.cfg.group_window_max,
-            &entry.coalesced_msg_ids,
-        );
         let batch = DispatchedBatch {
-            prior_group_context: Some(full_prior_ctx),
             latest_msg: msg,
             trigger,
             jev_approved,
@@ -435,7 +430,8 @@ impl BridgeService {
     ) -> Option<TriggerKind> {
         let is_same_partner = ctx.followup_partner.as_deref() == Some(msg.sender_id.as_str());
         if is_same_partner && verdict.prob_closing >= 0.55 {
-            self.buffer.record_followup_silent(gid);
+            self.buffer
+                .record_followup_silent_if_generation(gid, ctx.followup_generation);
             self.mark_air_filtered(&msg.dedup_key, "jev_partner_closing_ack", step_ts);
             return None;
         }

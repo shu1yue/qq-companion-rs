@@ -2,6 +2,7 @@ use super::{BufferedGroupEntry, GroupContextBuffer};
 use crate::models::MediaAttachment;
 use crate::util::{local_fixed_offset, lock_unpoisoned};
 use chrono::TimeZone;
+use std::collections::HashSet;
 
 impl GroupContextBuffer {
     /// 根据群内近期发言记录将 QQ 号还原为群昵称（同时兼容 `QQ:100002` 与纯数字 `100002`）
@@ -253,6 +254,8 @@ impl GroupContextBuffer {
         max_items: usize,
         exclude_msg_ids: &[String],
         bot_qq: &str,
+        peer_bot_qq: &HashSet<String>,
+        blocked_bot_qq: &HashSet<String>,
     ) -> String {
         let guard = lock_unpoisoned(&self.inner);
         let Some(queue) = guard.get(group_id) else {
@@ -263,6 +266,8 @@ impl GroupContextBuffer {
             .filter(|e| {
                 !e.is_bot_self
                     && e.sender_id != bot_qq
+                    && !peer_bot_qq.contains(&e.sender_id)
+                    && !blocked_bot_qq.contains(&e.sender_id)
                     && (e.message_id.is_empty()
                         || !exclude_msg_ids.iter().any(|id| id == &e.message_id))
             })

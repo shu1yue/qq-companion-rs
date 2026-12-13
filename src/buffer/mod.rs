@@ -46,6 +46,7 @@ pub(super) struct GroupFollowUpState {
     pub(super) window_opened_by_mention: bool,
     pub(super) turns_used: usize,
     pub(super) max_turns: usize,
+    pub(super) followup_generation: u64,
     pub(super) last_partner_id: String,
     pub(super) bot_message_ids: VecDeque<String>,
     pub(super) recent_random_img_hashes: HashMap<String, i64>,

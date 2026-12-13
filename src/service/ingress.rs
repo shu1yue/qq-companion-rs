@@ -15,7 +15,6 @@ struct InboundContext {
     in_burst_cd: bool,
     followup_prob: Option<f64>,
     resolved_at_others: Vec<String>,
-    prior_group_context: Option<String>,
 }
 
 impl BridgeService {
@@ -140,7 +139,6 @@ impl BridgeService {
             direct_trigger,
             eligible_for_random,
             eligible_for_followup,
-            ctx.prior_group_context,
             is_peer_bot,
             ctx.is_reply_to_bot,
             ctx.in_burst_cd,
@@ -180,7 +178,7 @@ impl BridgeService {
                 step_ts,
                 &self.cfg.group_followup_probs,
             );
-            let prior = self.buffer_and_persist_group_msg(
+            self.buffer_and_persist_group_msg(
                 &gid,
                 msg,
                 is_peer_bot,
@@ -198,7 +196,6 @@ impl BridgeService {
                 in_burst_cd,
                 followup_prob,
                 resolved_at_others,
-                prior_group_context: Some(prior),
             }
         } else if msg.reply_to_message_id.is_some() {
             // 私聊同样通过 OneBot get_msg 解析引用历史消息与旧图，避免私聊引用失效或错抓 last_private_images
@@ -212,7 +209,6 @@ impl BridgeService {
                 in_burst_cd: false,
                 followup_prob: None,
                 resolved_at_others: Vec::new(),
-                prior_group_context: None,
             }
         } else {
             InboundContext::default()
@@ -361,10 +357,7 @@ impl BridgeService {
         msg_images: &[MediaAttachment],
         has_voice_record: bool,
         step_ts: i64,
-    ) -> String {
-        let ctx = self
-            .buffer
-            .format_for_prompt(gid, self.cfg.group_window_max);
+    ) {
         let base_label = build_media_label(&msg.text, msg_images, has_voice_record);
         let buf_label = attach_thread_markers(&base_label, quoted_summary, resolved_at_others);
         if !buf_label.is_empty() {
@@ -419,7 +412,6 @@ impl BridgeService {
         let _ = self
             .store
             .update_state(&msg.dedup_key, "buffered", None, step_ts);
-        ctx
     }
 
     #[allow(clippy::too_many_arguments)]

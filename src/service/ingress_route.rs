@@ -149,7 +149,6 @@ impl BridgeService {
         direct_trigger: bool,
         eligible_for_random: bool,
         eligible_for_followup: bool,
-        prior_group_context: Option<String>,
         is_peer_bot: bool,
         is_reply_to_bot: bool,
         in_burst_cd: bool,
@@ -221,7 +220,6 @@ impl BridgeService {
         self.build_and_enqueue_batch(
             msg,
             trigger,
-            prior_group_context,
             is_peer_bot,
             is_reply_to_bot,
             followup_was_active,
@@ -488,7 +486,6 @@ impl BridgeService {
         &self,
         mut msg: NormalizedMessage,
         trigger: TriggerKind,
-        prior_group_context: Option<String>,
         is_peer_bot: bool,
         mut is_reply_to_bot: bool,
         followup_was_active: bool,
@@ -556,7 +553,6 @@ impl BridgeService {
                 debounce_ms
             };
         let batch = DispatchedBatch {
-            prior_group_context,
             latest_msg: msg,
             trigger,
             jev_approved: false,

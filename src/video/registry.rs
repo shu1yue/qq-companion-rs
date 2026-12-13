@@ -111,6 +111,21 @@ impl MediaRegistry {
         Self::default()
     }
 
+    /// 进程重启原位恢复历史热窗后，将作用域序号推进至已存在的最大 `[媒体#M<n>]` 以上，
+    /// 彻底杜绝重启后新登记媒体重用旧 `M1` 导致引用旧视频时张冠李戴。
+    pub fn seed_min_seq(&self, scope: &str, min_seq: u64) {
+        if min_seq == 0 {
+            return;
+        }
+        let mut guard = lock_unpoisoned(&self.by_scope);
+        let (seq, _) = guard
+            .entry(scope.to_string())
+            .or_insert_with(|| (0, VecDeque::with_capacity(MAX_MEDIA_ITEMS_PER_SCOPE)));
+        if *seq < min_seq {
+            *seq = min_seq;
+        }
+    }
+
     pub fn register(&self, scope: &str, target: MediaTarget, now_ts: i64) -> String {
         let mut guard = lock_unpoisoned(&self.by_scope);
         let (seq, queue) = guard
@@ -359,6 +374,24 @@ pub(super) fn looks_like_mp4_or_video(bytes: &[u8]) -> bool {
         || (bytes.starts_with(b"RIFF") && &bytes[8..12] == b"AVI ")
 }
 
+pub fn max_media_seq_in_text(text: &str) -> u64 {
+    let mut best = 0u64;
+    let mut rest = text;
+    while let Some(pos) = rest.find("[媒体#M") {
+        let after = &rest[pos + "[媒体#M".len()..];
+        let digits_len = after.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if digits_len > 0 {
+            if let Ok(num) = after[..digits_len].parse::<u64>() {
+                best = best.max(num);
+            }
+            rest = &after[digits_len..];
+        } else {
+            rest = after;
+        }
+    }
+    best
+}
+
 pub fn format_video_duration(secs: u64) -> String {
     if secs >= 3600 {
         let h = secs / 3600;
@@ -426,5 +459,24 @@ mod tests {
             120,
         );
         assert_eq!(reg.find("g1", "BV1AbCdEfGh1?p=2").unwrap().media_id, m3);
+    }
+
+    #[test]
+    fn seed_min_seq_and_max_media_seq_prevent_restart_collision() {
+        assert_eq!(max_media_seq_in_text("普通文本无编号"), 0);
+        assert_eq!(max_media_seq_in_text("看看 [媒体#M3] 再对比 [媒体#M12]"), 12);
+        let reg = MediaRegistry::new();
+        reg.seed_min_seq("group_1", 12);
+        let next = reg.register(
+            "group_1",
+            MediaTarget::Bilibili {
+                bvid: "BV1RestartNew1".to_string(),
+                page: Some(1),
+                meta: None,
+            },
+            200,
+        );
+        assert_eq!(next, "M13");
+        assert!(reg.find("group_1", "M1").is_none());
     }
 }

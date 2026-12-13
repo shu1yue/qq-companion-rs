@@ -210,81 +210,88 @@ fn map_relation(row: &rusqlite::Row<'_>) -> rusqlite::Result<MemoryRelationRecor
     })
 }
 
+pub(super) fn upsert_relation_on_conn(
+    conn: &rusqlite::Connection,
+    input: RelationUpsertInput<'_>,
+) -> Result<bool, StoreError> {
+    let Some((src_uid, dst_uid, target_dom)) =
+        canonicalize_edge(input.node_a, input.node_b, input.target_dominance.clamp(-1.0, 1.0))
+    else {
+        return Ok(false);
+    };
+    let target_s = input.target_strength.clamp(0.05, 1.0);
+    let target_w = input.target_warmth.clamp(-1.0, 1.0);
+    let contract = normalize_social_contract(input.contract);
+    let clean_note = truncate_chars(input.note.trim(), MAX_NOTE_CHARS);
+
+    let existing: Option<MemoryRelationRecord> = conn
+        .query_row(
+            "SELECT scope, src_uid, dst_uid, strength, warmth, dominance, contract, note, interactions, last_interact_ts, updated_ts
+             FROM memory_relations
+             WHERE scope = ?1 AND src_uid = ?2 AND dst_uid = ?3",
+            params![input.scope, &src_uid, &dst_uid],
+            map_relation,
+        )
+        .ok();
+
+    let (new_s, new_w, new_d, new_note, interactions) = match existing {
+        Some(old) => {
+            let cur_s = old.effective_strength(input.now_ts);
+            let cur_w = old.effective_warmth(input.now_ts);
+            let cur_d = old.effective_dominance(input.now_ts);
+            let blended_s = cur_s * 0.72 + target_s * 0.28;
+            let ns = (cur_s + (blended_s - cur_s).clamp(-0.14, 0.12)).clamp(0.05, 1.0);
+            let nw = (cur_w + (target_w - cur_w).clamp(-0.18, 0.18)).clamp(-1.0, 1.0);
+            let nd = (cur_d + (target_dom - cur_d).clamp(-0.15, 0.15)).clamp(-1.0, 1.0);
+            let note = if clean_note.is_empty() {
+                old.note
+            } else {
+                clean_note
+            };
+            (ns, nw, nd, note, old.interactions.saturating_add(1))
+        }
+        None => (
+            target_s.clamp(0.15, 0.52),
+            target_w.clamp(-0.45, 0.55),
+            target_dom.clamp(-0.45, 0.45),
+            clean_note,
+            1,
+        ),
+    };
+
+    conn.execute(
+        "INSERT INTO memory_relations (scope, src_uid, dst_uid, strength, warmth, dominance, contract, note, interactions, last_interact_ts, updated_ts)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10)
+         ON CONFLICT(scope, src_uid, dst_uid) DO UPDATE SET
+           strength = excluded.strength,
+           warmth = excluded.warmth,
+           dominance = excluded.dominance,
+           contract = excluded.contract,
+           note = excluded.note,
+           interactions = excluded.interactions,
+           last_interact_ts = excluded.last_interact_ts,
+           updated_ts = excluded.updated_ts",
+        params![
+            input.scope,
+            &src_uid,
+            &dst_uid,
+            new_s,
+            new_w,
+            new_d,
+            contract,
+            &new_note,
+            interactions,
+            input.now_ts
+        ],
+    )?;
+    Ok(true)
+}
+
 impl Store {
     /// 平滑写入/演化一条关系边（带指数降温先验 + 单批防刷屏限幅，杜绝刷十句彩虹屁直接拉满或一次互怼洗白老熟人）。
     pub fn upsert_distilled_relation(&self, input: RelationUpsertInput<'_>) -> Result<bool, StoreError> {
-        let Some((src_uid, dst_uid, target_dom)) =
-            canonicalize_edge(input.node_a, input.node_b, input.target_dominance.clamp(-1.0, 1.0))
-        else {
-            return Ok(false);
-        };
-        let target_s = input.target_strength.clamp(0.05, 1.0);
-        let target_w = input.target_warmth.clamp(-1.0, 1.0);
-        let contract = normalize_social_contract(input.contract);
-        let clean_note = truncate_chars(input.note.trim(), MAX_NOTE_CHARS);
-
         let conn = lock_unpoisoned(&self.conn);
-        let existing: Option<MemoryRelationRecord> = conn
-            .query_row(
-                "SELECT scope, src_uid, dst_uid, strength, warmth, dominance, contract, note, interactions, last_interact_ts, updated_ts
-                 FROM memory_relations
-                 WHERE scope = ?1 AND src_uid = ?2 AND dst_uid = ?3",
-                params![input.scope, &src_uid, &dst_uid],
-                map_relation,
-            )
-            .ok();
-
-        let (new_s, new_w, new_d, new_note, interactions) = match existing {
-            Some(old) => {
-                let cur_s = old.effective_strength(input.now_ts);
-                let cur_w = old.effective_warmth(input.now_ts);
-                let cur_d = old.effective_dominance(input.now_ts);
-                let blended_s = cur_s * 0.72 + target_s * 0.28;
-                let ns = (cur_s + (blended_s - cur_s).clamp(-0.14, 0.12)).clamp(0.05, 1.0);
-                let nw = (cur_w + (target_w - cur_w).clamp(-0.18, 0.18)).clamp(-1.0, 1.0);
-                let nd = (cur_d + (target_dom - cur_d).clamp(-0.15, 0.15)).clamp(-1.0, 1.0);
-                let note = if clean_note.is_empty() {
-                    old.note
-                } else {
-                    clean_note
-                };
-                (ns, nw, nd, note, old.interactions.saturating_add(1))
-            }
-            None => (
-                target_s.clamp(0.15, 0.52),
-                target_w.clamp(-0.45, 0.55),
-                target_dom.clamp(-0.45, 0.45),
-                clean_note,
-                1,
-            ),
-        };
-
-        conn.execute(
-            "INSERT INTO memory_relations (scope, src_uid, dst_uid, strength, warmth, dominance, contract, note, interactions, last_interact_ts, updated_ts)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10)
-             ON CONFLICT(scope, src_uid, dst_uid) DO UPDATE SET
-               strength = excluded.strength,
-               warmth = excluded.warmth,
-               dominance = excluded.dominance,
-               contract = excluded.contract,
-               note = excluded.note,
-               interactions = excluded.interactions,
-               last_interact_ts = excluded.last_interact_ts,
-               updated_ts = excluded.updated_ts",
-            params![
-                input.scope,
-                &src_uid,
-                &dst_uid,
-                new_s,
-                new_w,
-                new_d,
-                contract,
-                &new_note,
-                interactions,
-                input.now_ts
-            ],
-        )?;
-        Ok(true)
+        upsert_relation_on_conn(&conn, input)
     }
 
     pub fn list_scope_relations(&self, scope: &str) -> Result<Vec<MemoryRelationRecord>, StoreError> {

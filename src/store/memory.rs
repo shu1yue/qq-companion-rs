@@ -1,8 +1,9 @@
-use super::memory_match::{
-    find_near_duplicate_note_row, merge_csv_tokens, truncate_profile_summary,
+use super::memory_tx::{
+    delete_note_on_conn, replace_note_on_conn, upsert_note_on_conn, upsert_profile_on_conn,
+    MemoryNoteWrite, MemoryProfileWrite,
 };
 use super::{Store, StoreError};
-use crate::util::{lock_unpoisoned, truncate_chars};
+use crate::util::lock_unpoisoned;
 use rusqlite::{params, OptionalExtension, TransactionBehavior};
 
 #[derive(Debug, Clone, Default)]
@@ -55,42 +56,29 @@ impl Store {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn upsert_memory_profile_inner(&self, scope: &str, user_id: &str, display_name: &str, aliases: &str, summary: &str, now_ts: i64, replace_aliases: bool) -> Result<bool, StoreError> {
-        let (clean_uid, clean_name, clean_summary) = (user_id.trim(), display_name.trim(), summary.trim());
-        if clean_uid.is_empty() || (!replace_aliases && clean_summary.is_empty() && aliases.trim().is_empty()) {
-            return Ok(false);
-        }
+    fn upsert_memory_profile_inner(
+        &self,
+        scope: &str,
+        user_id: &str,
+        display_name: &str,
+        aliases: &str,
+        summary: &str,
+        now_ts: i64,
+        replace_aliases: bool,
+    ) -> Result<bool, StoreError> {
         let conn = lock_unpoisoned(&self.conn);
-        let existing: Option<(String, String, String)> = conn
-            .query_row(
-                "SELECT display_name, aliases, summary FROM memory_profiles WHERE scope = ?1 AND user_id = ?2",
-                params![scope, clean_uid],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
-            .optional()?;
-        let (final_name, final_aliases, final_summary) = if let Some((old_name, old_aliases, old_summary)) = existing {
-            let name = if clean_name.is_empty() { old_name.clone() } else { clean_name.to_string() };
-            let merged_aliases = if replace_aliases { merge_csv_tokens("", aliases) } else { merge_csv_tokens(&old_aliases, aliases) };
-            let merged_summary = if clean_summary.is_empty() { old_summary.clone() } else { truncate_profile_summary(clean_summary, 220) };
-            if name == old_name && merged_aliases == old_aliases && merged_summary == old_summary {
-                return Ok(false);
-            }
-            (name, merged_aliases, merged_summary)
-        } else {
-            if clean_summary.is_empty() && aliases.trim().is_empty() {
-                return Ok(false);
-            }
-            (if clean_name.is_empty() { clean_uid.to_string() } else { clean_name.to_string() }, merge_csv_tokens("", aliases), truncate_profile_summary(clean_summary, 220))
-        };
-        conn.execute(
-            "INSERT INTO memory_profiles (scope, user_id, display_name, aliases, summary, updated_ts)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-             ON CONFLICT(scope, user_id) DO UPDATE SET
-               display_name = excluded.display_name, aliases = excluded.aliases,
-               summary = excluded.summary, updated_ts = excluded.updated_ts",
-            params![scope, clean_uid, final_name, final_aliases, final_summary, now_ts],
-        )?;
-        Ok(true)
+        upsert_profile_on_conn(
+            &conn,
+            scope,
+            &MemoryProfileWrite {
+                user_id: user_id.to_string(),
+                display_name: display_name.to_string(),
+                aliases: aliases.to_string(),
+                summary: summary.to_string(),
+                replace_aliases,
+            },
+            now_ts,
+        )
     }
 
     /// 按「会话作用域 + topic_key」写入或更新长期记忆笔记（永久保存，绝不自动 TTL 删除）。
@@ -118,54 +106,18 @@ impl Store {
         importance: i64,
         now_ts: i64,
     ) -> Result<(bool, i64), StoreError> {
-        let clean_key = topic_key.trim();
-        let clean_content = content.trim();
-        if clean_key.is_empty() || clean_content.is_empty() {
-            return Ok((false, 0));
-        }
-        let clamped_imp = importance.clamp(1, 5);
-        let bounded_content = truncate_chars(clean_content, 260);
         let conn = lock_unpoisoned(&self.conn);
-        let mut target_key = clean_key.to_string();
-        let mut existing: Option<(String, String, i64)> = conn
-            .query_row(
-                "SELECT content, keywords, importance FROM memory_notes WHERE scope = ?1 AND topic_key = ?2",
-                params![scope, &target_key],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
-            .optional()?;
-        if existing.is_none() {
-            if let Some((old_key, old_content, old_kw, old_imp)) =
-                find_near_duplicate_note_row(&conn, scope, clean_key, &bounded_content)?
-            {
-                if bounded_content.chars().count() <= old_content.chars().count() {
-                    return Ok((false, old_imp));
-                }
-                target_key = old_key;
-                existing = Some((old_content, old_kw, old_imp));
-            }
-        }
-        let (final_kw, final_imp) = if let Some((old_content, old_kw, old_imp)) = existing {
-            let merged_kw = merge_csv_tokens(&old_kw, keywords);
-            let eff_imp = old_imp.max(clamped_imp);
-            if bounded_content == old_content && merged_kw == old_kw && eff_imp == old_imp {
-                return Ok((false, eff_imp));
-            }
-            (merged_kw, eff_imp)
-        } else {
-            (merge_csv_tokens("", keywords), clamped_imp)
-        };
-        conn.execute(
-            "INSERT INTO memory_notes (scope, topic_key, content, keywords, importance, created_ts, updated_ts)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)
-             ON CONFLICT(scope, topic_key) DO UPDATE SET
-               content = excluded.content,
-               keywords = excluded.keywords,
-               importance = MAX(memory_notes.importance, excluded.importance),
-               updated_ts = excluded.updated_ts",
-            params![scope, &target_key, bounded_content, final_kw, final_imp, now_ts],
-        )?;
-        Ok((true, final_imp))
+        upsert_note_on_conn(
+            &conn,
+            scope,
+            &MemoryNoteWrite {
+                topic_key: topic_key.to_string(),
+                content: content.to_string(),
+                keywords: keywords.to_string(),
+                importance,
+            },
+            now_ts,
+        )
     }
 
     /// 供深度重炼原子覆写指定 `topic_key` 的笔记（跳过近重复长度拦截，绝不先删后插导致丢失）。
@@ -178,40 +130,24 @@ impl Store {
         importance: i64,
         now_ts: i64,
     ) -> Result<bool, StoreError> {
-        let clean_key = topic_key.trim();
-        let clean_content = content.trim();
-        if clean_key.is_empty() || clean_content.is_empty() {
-            return Ok(false);
-        }
-        let clamped_imp = importance.clamp(1, 5);
-        let bounded_content = truncate_chars(clean_content, 260);
-        let clean_kw = merge_csv_tokens("", keywords);
         let conn = lock_unpoisoned(&self.conn);
-        conn.execute(
-            "INSERT INTO memory_notes (scope, topic_key, content, keywords, importance, created_ts, updated_ts)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)
-             ON CONFLICT(scope, topic_key) DO UPDATE SET
-               content = excluded.content,
-               keywords = excluded.keywords,
-               importance = excluded.importance,
-               updated_ts = excluded.updated_ts",
-            params![scope, clean_key, bounded_content, clean_kw, clamped_imp, now_ts],
-        )?;
-        Ok(true)
+        replace_note_on_conn(
+            &conn,
+            scope,
+            &MemoryNoteWrite {
+                topic_key: topic_key.to_string(),
+                content: content.to_string(),
+                keywords: keywords.to_string(),
+                importance,
+            },
+            now_ts,
+        )
     }
 
     /// 供深度重炼/去重合并清理指定作用域下的冗余或错误笔记键。
     pub fn delete_memory_note(&self, scope: &str, topic_key: &str) -> Result<bool, StoreError> {
-        let clean_key = topic_key.trim();
-        if clean_key.is_empty() {
-            return Ok(false);
-        }
         let conn = lock_unpoisoned(&self.conn);
-        let affected = conn.execute(
-            "DELETE FROM memory_notes WHERE scope = ?1 AND topic_key = ?2",
-            params![scope, clean_key],
-        )?;
-        Ok(affected > 0)
+        delete_note_on_conn(&conn, scope, topic_key)
     }
 
     pub fn get_profile_aliases(

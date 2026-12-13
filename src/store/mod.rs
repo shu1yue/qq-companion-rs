@@ -3,6 +3,7 @@ mod history;
 mod ledger;
 mod memory;
 mod memory_match;
+mod memory_tx;
 mod quota;
 mod relations;
 mod sleep;
@@ -20,6 +21,10 @@ pub use memory::{
 pub use memory_match::{
     format_existing_profiles_for_distill, format_existing_profiles_for_distill_with_speakers,
     truncate_profile_summary,
+};
+pub use memory_tx::{
+    DeepRedistillCommitPlan, DeepRedistillCommitSummary, DistillCommitPlan, DistillCommitSummary,
+    MemoryNoteWrite, MemoryProfileWrite, MemoryRelationWrite,
 };
 pub use quota::{
     MetricsSnapshot, ReserveOutcome, ReserveRequest, ReservedQuotaGuard, ScopeUsageSnapshot,

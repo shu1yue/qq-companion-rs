@@ -65,6 +65,8 @@ impl BridgeService {
                     12,
                     &batch.coalesced_msg_ids,
                     &self.cfg.bot_qq,
+                    &self.cfg.peer_bot_qq,
+                    &self.cfg.blocked_bot_qq,
                 );
                 if recent_human.is_empty() {
                     effective_text.to_string()

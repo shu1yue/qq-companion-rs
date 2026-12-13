@@ -7,8 +7,8 @@ mod tools;
 
 pub use distill::{
     parse_deep_redistill_json, parse_distilled_memory_json, parse_folded_episode_json,
-    DeepRedistillBatch, DistilledMemoryBatch, DistilledNote, DistilledProfile, FoldedEpisode,
-    FoldedEpisodeBatch,
+    DeepRedistillBatch, DistilledMemoryBatch, DistilledNote, DistilledProfile, DistilledRelation,
+    FoldedEpisode, FoldedEpisodeBatch,
 };
 pub use routing::select_dashscope_group_model;
 

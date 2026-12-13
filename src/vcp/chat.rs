@@ -377,6 +377,7 @@ impl VcpClient {
                     .execute_tool_round(
                         registry, tool_calls, scope, trigger, allowed_fetch_urls,
                         quoted_message_summary, group_context_block, private_history, images,
+                        started_at, overall_budget,
                     )
                     .await;
                 apply_round_output_budget(&mut outputs);
@@ -422,8 +423,27 @@ impl VcpClient {
         group_context_block: Option<&str>,
         private_history: &[(String, String)],
         images: &[ResolvedImage],
+        started_at: Instant,
+        overall_budget: Duration,
     ) -> Vec<ToolCallOutput> {
         let now_ts = Utc::now().timestamp();
+        let remaining = overall_budget.saturating_sub(started_at.elapsed());
+        if remaining <= Duration::from_secs(2) {
+            return tool_calls
+                .into_iter()
+                .map(|tc| ToolCallOutput {
+                    call_id: tc.id,
+                    content: "（本轮总体耗时已接近上限，未继续等待外部工具，请直接结合已有信息简洁作答）"
+                        .to_string(),
+                    discovered_urls: Vec::new(),
+                    relay_usage: VcpUsage::default(),
+                })
+                .collect();
+        }
+        // 给尾轮模型汇总答案预留 5 秒余量，防止慢工具在总体预算所剩无几时拖死会话锁
+        let tool_timeout = remaining
+            .saturating_sub(Duration::from_secs(5))
+            .max(Duration::from_millis(250));
         let exec_ctx = ToolExecutionContext {
             web_search: self.web_search.as_ref(),
             video_relay: self.video_relay.as_ref(),
@@ -450,9 +470,22 @@ impl VcpClient {
                         relay_usage: VcpUsage::default(),
                     };
                 }
-                registry
-                    .execute(tc.id, tc.function.name.as_str(), &tc.function.arguments, ctx)
-                    .await
+                let call_id = tc.id.clone();
+                match tokio::time::timeout(
+                    tool_timeout,
+                    registry.execute(tc.id, tc.function.name.as_str(), &tc.function.arguments, ctx),
+                )
+                .await
+                {
+                    Ok(out) => out,
+                    Err(_) => ToolCallOutput {
+                        call_id,
+                        content: "（该外部工具执行超时已中断等待，请直接基于已获取结果或现有信息作答，严禁编造未查到的内容）"
+                            .to_string(),
+                        discovered_urls: Vec::new(),
+                        relay_usage: VcpUsage::default(),
+                    },
+                }
             }
         });
         join_all(futs).await

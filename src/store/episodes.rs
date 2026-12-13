@@ -134,15 +134,23 @@ impl Store {
             return Ok(Vec::new());
         }
         let bot_aliases_lower = build_bot_aliases_lower(bot_aliases);
-        let conn = lock_unpoisoned(&self.conn);
-        let mut stmt = conn.prepare(
-            "SELECT id, scope, start_ts, end_ts, source_end_msg_id, summary, keywords, created_ts
-             FROM memory_episodes
-             WHERE scope = ?1 AND id < ?2
-             ORDER BY id DESC
-             LIMIT 400",
-        )?;
-        let rows = stmt.query_map(params![scope, before_id], map_episode_row)?;
+        // 仅在 SQLite 连接锁内拉取候选行，随后立即释放锁再执行分词、打分与排序（避免阻塞并发入站写库）
+        let candidates: Vec<MemoryEpisodeRecord> = {
+            let conn = lock_unpoisoned(&self.conn);
+            let mut stmt = conn.prepare(
+                "SELECT id, scope, start_ts, end_ts, source_end_msg_id, summary, keywords, created_ts
+                 FROM memory_episodes
+                 WHERE scope = ?1 AND id < ?2
+                 ORDER BY id DESC
+                 LIMIT 400",
+            )?;
+            let rows = stmt.query_map(params![scope, before_id], map_episode_row)?;
+            let mut list = Vec::new();
+            for row in rows {
+                list.push(row?);
+            }
+            list
+        };
         let query_tokens: Vec<String> = split_query_clauses(&query_lower)
             .into_iter()
             .filter(|t| {
@@ -154,8 +162,7 @@ impl Store {
             .map(String::from)
             .collect();
         let mut scored: Vec<(i64, MemoryEpisodeRecord)> = Vec::new();
-        for row in rows {
-            let ep = row?;
+        for ep in candidates {
             let mut hits = 0i64;
             let mut seen_kw: HashSet<String> = HashSet::new();
             for tok in split_tokens(&ep.keywords) {

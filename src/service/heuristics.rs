@@ -484,6 +484,15 @@ pub(super) fn is_substantive_human_message(
     cleaned.trim().chars().count() > 3
 }
 
+pub(super) fn is_media_placeholder_line(line: &str) -> bool {
+    let t = line.trim();
+    t.is_empty()
+        || matches!(
+            t,
+            "[图片]" | "[语音]" | "[表情包]" | "[视频]" | "[图片][语音]"
+        )
+}
+
 /// 将同行 AI（`peer_bot_qq`）在群聊中的发言格式化为无 QQ 号的紧凑语境行，
 /// 既保留人类回复/复读所需的前半句语境（防主语截肢），又避免长篇百科刷屏或被误建档。
 pub(super) fn format_peer_bot_transcript_line(

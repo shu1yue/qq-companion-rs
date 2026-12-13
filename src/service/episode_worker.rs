@@ -5,7 +5,7 @@ use super::heuristics::{
 use super::memory_guard::{
     split_alias_tokens, PEER_BOT_RESERVED_ALIASES, SELF_BOT_RESERVED_ALIASES,
 };
-use super::memory_worker::InflightScopeGuard;
+use super::memory_plan::InflightScopeGuard;
 use super::BridgeService;
 use crate::models::Scene;
 use crate::util::local_fixed_offset;

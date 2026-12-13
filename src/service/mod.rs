@@ -10,6 +10,7 @@ mod ingress_media;
 mod ingress_route;
 mod media_stage;
 mod memory_guard;
+mod memory_plan;
 mod memory_worker;
 mod owner_cmd;
 mod pipeline;
@@ -66,7 +67,6 @@ struct FrozenLayer1Memory {
 
 #[derive(Debug, Clone)]
 struct DispatchedBatch {
-    prior_group_context: Option<String>,
     latest_msg: NormalizedMessage,
     trigger: TriggerKind,
     jev_approved: bool,
@@ -117,8 +117,7 @@ pub struct BridgeService {
     pending_jev: DebounceQueue<PendingJevEntry>,
     session_locks: Arc<Mutex<HashMap<String, Arc<AsyncMutex<()>>>>>,
     frozen_layer1: Arc<Mutex<HashMap<String, FrozenLayer1Memory>>>,
-    pub(super) memory_distill_inflight: Arc<Mutex<HashSet<String>>>,
-    pub(super) explicit_distill_pending: Arc<Mutex<HashSet<String>>>,
+    memory_distill_state: Arc<Mutex<HashMap<String, memory_plan::DistillScopeState>>>,
     pub(super) episode_fold_inflight: Arc<Mutex<HashSet<String>>>,
     inflight_tasks: Arc<AtomicUsize>,
     inflight_notify: Arc<Notify>,
@@ -176,6 +175,10 @@ impl BridgeService {
                             startup_overflow_catchup.push((gid.clone(), target_upper));
                         }
                     }
+                    let max_media_seq = rows.iter().map(|r| crate::video::max_media_seq_in_text(&r.content)).max().unwrap_or(0);
+                    if let Some(vr) = vcp.video_relay().filter(|_| max_media_seq > 0) {
+                        vr.registry().seed_min_seq(&format!("group_{gid}"), max_media_seq);
+                    }
                     let entries: Vec<BufferedGroupEntry> = rows
                         .into_iter()
                         .map(|row| BufferedGroupEntry {
@@ -220,8 +223,7 @@ impl BridgeService {
             pending_jev: DebounceQueue::new(),
             session_locks: Arc::new(Mutex::new(HashMap::new())),
             frozen_layer1: Arc::new(Mutex::new(HashMap::new())),
-            memory_distill_inflight: Arc::new(Mutex::new(HashSet::new())),
-            explicit_distill_pending: Arc::new(Mutex::new(HashSet::new())),
+            memory_distill_state: Arc::new(Mutex::new(HashMap::new())),
             episode_fold_inflight: Arc::new(Mutex::new(HashSet::new())),
             inflight_tasks: Arc::new(AtomicUsize::new(0)),
             inflight_notify: Arc::new(Notify::new()),

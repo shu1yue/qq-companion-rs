@@ -5,10 +5,13 @@ use super::memory_guard::{
     sanitize_distilled_topic_key, scrub_cross_user_alias_claims_in_summary, split_alias_tokens,
     strip_impression_tail, NoteAliasGuard,
 };
-use super::memory_worker::{is_allowed_profile_uid, InflightScopeGuard};
+use super::memory_plan::{is_allowed_profile_uid, DistillScopeGuard};
 use super::BridgeService;
 use crate::models::Scene;
-use crate::store::{MemoryNoteRecord, MemoryProfileRecord};
+use crate::store::{
+    DeepRedistillCommitPlan, MemoryNoteRecord, MemoryNoteWrite, MemoryProfileRecord,
+    MemoryProfileWrite,
+};
 use crate::util::local_fixed_offset;
 use chrono::TimeZone;
 use std::collections::HashSet;
@@ -29,17 +32,21 @@ impl BridgeService {
         reply_scene: Scene,
         reply_target: String,
     ) -> Result<(), String> {
-        let Some(inflight_guard) =
-            InflightScopeGuard::acquire(&self.memory_distill_inflight, &scope)
+        let Some(mut scope_guard) =
+            DistillScopeGuard::acquire(&self.memory_distill_state, &scope, None)
         else {
             return Err(format!("作用域 {scope} 当前已有记忆提炼任务在途，请稍后再试。"));
         };
         let svc = self.clone();
         tokio::spawn(async move {
-            let _guard = inflight_guard;
             let report = svc
                 .run_deep_memory_redistill_inner(&scope, group_id.as_deref())
                 .await;
+            let handoff = scope_guard.take_pending_or_finish(false).err().flatten();
+            drop(scope_guard);
+            if let Some(req) = handoff {
+                svc.dispatch_pending_explicit_distill(scope.clone(), req);
+            }
             if let Err(err) = svc
                 .ws_hub
                 .send_text_message(reply_scene, &reply_target, &report, svc.ws_ack_timeout)
@@ -99,8 +106,15 @@ impl BridgeService {
             }
         };
         let _ = self.store.record_distill_usage(&usage, now_ts);
-        let (p_upd, n_upd, n_del) =
-            self.apply_deep_redistill_batch(scope, batch, &profiles, &notes, now_ts);
+        let (p_upd, n_upd, n_del) = match self.apply_deep_redistill_batch(
+            scope, batch, &profiles, &notes, now_ts,
+        ) {
+            Ok(counts) => counts,
+            Err(err) => {
+                warn!(scope = %scope, error = %err, "旗舰深度记忆重炼原子事务提交失败，已完整回滚");
+                return format!("深度记忆重炼写入失败并已回滚（{scope}）：{err}");
+            }
+        };
         if p_upd > 0 || n_upd > 0 || n_del > 0 {
             self.mark_static_memory_dirty(scope, true);
         }
@@ -127,11 +141,11 @@ impl BridgeService {
         profiles: &[MemoryProfileRecord],
         existing_notes: &[MemoryNoteRecord],
         now_ts: i64,
-    ) -> (usize, usize, usize) {
+    ) -> Result<(usize, usize, usize), crate::store::StoreError> {
         let dyn_peer_names = self.resolve_dyn_peer_names(scope);
-        let (mut p_upd, mut n_upd, mut n_del) = (0usize, 0usize, 0usize);
         let mut live_profiles = profiles.to_vec();
         let mut accepted_summaries: Vec<(String, String)> = Vec::new();
+        let mut profile_writes: Vec<MemoryProfileWrite> = Vec::new();
         for p in batch.profiles {
             let uid = p.user_id.trim();
             if !is_allowed_profile_uid(uid, &self.cfg)
@@ -168,46 +182,33 @@ impl BridgeService {
             if clean_summary.is_empty() {
                 continue;
             }
-            if let Ok(true) = self.store.upsert_memory_profile_replacing_aliases(
+            record_accepted_profile_in_place(
+                &mut live_profiles,
                 scope,
                 uid,
                 &p.display_name,
                 &safe_aliases,
                 &clean_summary,
                 now_ts,
-            ) {
-                p_upd += 1;
-                record_accepted_profile_in_place(
-                    &mut live_profiles,
-                    scope,
-                    uid,
-                    &p.display_name,
-                    &safe_aliases,
-                    &clean_summary,
-                    now_ts,
-                );
-                accepted_summaries.push((uid.to_string(), clean_summary));
-            }
+            );
+            accepted_summaries.push((uid.to_string(), clean_summary.clone()));
+            profile_writes.push(MemoryProfileWrite {
+                user_id: uid.to_string(),
+                display_name: p.display_name,
+                aliases: safe_aliases,
+                summary: clean_summary,
+                replace_aliases: true,
+            });
         }
 
-        let kept_keys: HashSet<String> = batch
-            .notes
-            .iter()
-            .map(|n| sanitize_distilled_topic_key(&n.topic_key))
-            .filter(|k| !k.is_empty())
-            .collect();
-        for raw_del in batch.delete_note_keys {
-            let del_key = sanitize_distilled_topic_key(&raw_del);
-            if !del_key.is_empty()
-                && !kept_keys.contains(&del_key)
-                && self.store.delete_memory_note(scope, &del_key).unwrap_or(false)
-            {
-                n_del += 1;
-            }
-        }
+        // 先全量校验新替代笔记，再校验删除键（绝不在替代笔记未通过护栏时提前删除旧记忆！）
+        let mut replace_notes: Vec<MemoryNoteWrite> = Vec::new();
+        let mut validated_kept_keys: HashSet<String> = HashSet::new();
+        let mut rejected_replacements = 0usize;
         for n in batch.notes {
             let clean_key = sanitize_distilled_topic_key(&n.topic_key);
             if clean_key.is_empty()
+                || n.content.trim().is_empty()
                 || is_blocked_note_fields(&clean_key, &n.content, &n.keywords)
                 || is_invalid_alias_note(&clean_key, &n.content, &dyn_peer_names)
                 || is_invalid_non_alias_note(
@@ -218,20 +219,70 @@ impl BridgeService {
                     &self.cfg.blocked_bot_qq,
                 )
             {
+                rejected_replacements += 1;
+                warn!(scope = %scope, topic_key = %n.topic_key, "深度重炼替代笔记未通过校验，将保护被合并旧键防丢失");
                 continue;
             }
-            if let Ok(true) = self.store.replace_memory_note(
-                scope,
-                &clean_key,
-                &n.content,
-                &n.keywords,
-                n.importance,
-                now_ts,
-            ) {
-                n_upd += 1;
-            }
+            validated_kept_keys.insert(clean_key.clone());
+            replace_notes.push(MemoryNoteWrite {
+                topic_key: clean_key,
+                content: n.content,
+                keywords: n.keywords,
+                importance: n.importance,
+            });
         }
-        (p_upd, n_upd, n_del)
+
+        let snapshot_notes: std::collections::HashMap<String, &MemoryNoteRecord> = existing_notes
+            .iter()
+            .map(|n| (sanitize_distilled_topic_key(&n.topic_key), n))
+            .filter(|(k, _)| !k.is_empty())
+            .collect();
+        let mut delete_note_keys: Vec<String> = Vec::new();
+        let mut seen_del: HashSet<String> = HashSet::new();
+        for raw_del in batch.delete_note_keys {
+            let del_key = sanitize_distilled_topic_key(&raw_del);
+            if del_key.is_empty()
+                || validated_kept_keys.contains(&del_key)
+                || !seen_del.insert(del_key.clone())
+            {
+                continue;
+            }
+            let Some(orig_note) = snapshot_notes.get(&del_key) else {
+                continue;
+            };
+            // 若同批存在未通过校验的替代笔记，仅放行“自身已违反护栏”的脏旧键删除，保留正常旧笔记防止合并丢失
+            if rejected_replacements > 0 {
+                let orig_invalid = is_blocked_note_fields(
+                    &orig_note.topic_key,
+                    &orig_note.content,
+                    &orig_note.keywords,
+                ) || is_invalid_alias_note(
+                    &orig_note.topic_key,
+                    &orig_note.content,
+                    &dyn_peer_names,
+                ) || is_invalid_non_alias_note(
+                    &orig_note.topic_key,
+                    &orig_note.content,
+                    &orig_note.keywords,
+                    &self.cfg.peer_bot_qq,
+                    &self.cfg.blocked_bot_qq,
+                );
+                if !orig_invalid {
+                    warn!(scope = %scope, topic_key = %orig_note.topic_key, "因替代笔记未通过校验，已跳过删除原正常旧笔记");
+                    continue;
+                }
+            }
+            delete_note_keys.push(orig_note.topic_key.clone());
+        }
+
+        let plan = DeepRedistillCommitPlan {
+            profiles: profile_writes,
+            replace_notes,
+            delete_note_keys,
+            now_ts,
+        };
+        let sum = self.store.commit_deep_redistill_atomic(scope, &plan)?;
+        Ok((sum.profiles_updated, sum.notes_updated, sum.notes_deleted))
     }
 
     fn build_deep_redistill_evidence(
