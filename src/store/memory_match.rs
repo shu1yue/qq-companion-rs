@@ -172,10 +172,7 @@ pub(super) fn is_near_duplicate_note_content(cand: &str, existing: &str) -> bool
 }
 
 pub(super) fn build_bot_aliases_lower(bot_aliases: &[String]) -> Vec<String> {
-    let mut out: Vec<String> = ["小星", "星澜", "助手", "机器人"]
-        .iter()
-        .map(|s| s.to_string())
-        .collect();
+    let mut out: Vec<String> = Vec::with_capacity(bot_aliases.len());
     for alias in bot_aliases {
         let low = alias.trim().to_lowercase();
         if !low.is_empty() && !out.iter().any(|x| x == &low) {

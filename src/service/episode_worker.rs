@@ -509,8 +509,7 @@ pub(super) fn sanitize_episode_keywords(
 }
 
 /// 阶段胶囊关键词防“人名挤占”：
-/// 当存在非人名实体话题词时，优先保留话题词并将已知群友名/外号上限收在 2 个；
-/// 若整组全是人名则原样保留（不清空）。
+/// 优先保留非人名实体话题词，并将已知群友名/外号上限严格收在 2 个（即便整组全是人名也同样截断至 2 个）。
 pub(super) fn cap_episode_person_keywords(
     sanitized: &str,
     known_human_names: &HashSet<String>,
@@ -527,9 +526,6 @@ pub(super) fn cap_episode_person_keywords(
         } else {
             topics.push(tok);
         }
-    }
-    if topics.is_empty() {
-        return sanitized.to_string();
     }
     persons.truncate(MAX_EPISODE_PERSON_KEYWORDS);
     topics.extend(persons);
@@ -554,8 +550,8 @@ mod tests {
         );
         assert_eq!(
             cap_episode_person_keywords("阿甲,阿乙,阿丙,阿丁", &humans),
-            "阿甲,阿乙,阿丙,阿丁",
-            "无话题词时不清空原关键词"
+            "阿甲,阿乙",
+            "全人名场景也应严格截断至最多 2 个人名且不清空"
         );
     }
 }

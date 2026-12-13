@@ -1140,7 +1140,7 @@ async fn test_v4_precision_dynamic_recall_no_false_hits() {
 
     let mut cfg = make_test_config(&tmp, priv_url, grp_url);
     cfg.enable_long_term_memory = true;
-    cfg.bot_aliases = vec!["小星".to_string(), "猫猫".to_string()];
+    cfg.bot_aliases = vec!["小星".to_string(), "猫猫".to_string(), "助手".to_string()];
     cfg.group_debounce_ms = 0;
     cfg.user_cooldown_seconds = 0;
     cfg.group_daily_limit = 20;

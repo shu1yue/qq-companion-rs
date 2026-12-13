@@ -59,8 +59,8 @@ struct FrozenLayer1Memory {
     last_chat_ts: i64,
     stable_dirty: bool,
     stable_force_refresh: bool,
+    /// Layer 1b 胶囊脏标记：一旦热窗溢出折叠或显式刷新置脏，下次对话立即补齐 append-only 区块（不触碰 Layer 1a）。
     episodes_dirty: bool,
-    episodes_force_refresh: bool,
     version: u64,
     initialized: bool,
 }
@@ -339,7 +339,6 @@ impl BridgeService {
             if force_refresh {
                 entry.stable_force_refresh = true;
                 entry.episodes_dirty = true;
-                entry.episodes_force_refresh = true;
             }
         } else {
             cache.insert(
@@ -348,7 +347,6 @@ impl BridgeService {
                     stable_dirty: true,
                     stable_force_refresh: force_refresh,
                     episodes_dirty: force_refresh,
-                    episodes_force_refresh: force_refresh,
                     version: 1,
                     ..Default::default()
                 },
@@ -364,14 +362,12 @@ impl BridgeService {
         let mut cache = lock_unpoisoned(&self.frozen_layer1);
         if let Some(entry) = cache.get_mut(scope) {
             entry.episodes_dirty = true;
-            entry.episodes_force_refresh = true;
             entry.version = entry.version.wrapping_add(1);
         } else {
             cache.insert(
                 scope.to_string(),
                 FrozenLayer1Memory {
                     episodes_dirty: true,
-                    episodes_force_refresh: true,
                     version: 1,
                     ..Default::default()
                 },
@@ -400,9 +396,7 @@ impl BridgeService {
                 let need_stable = !entry.initialized
                     || entry.stable_force_refresh
                     || (entry.stable_dirty && (idle_secs >= stable_idle_gate || age_secs >= stable_age_gate));
-                let need_episodes = !entry.initialized
-                    || entry.episodes_force_refresh
-                    || (entry.episodes_dirty && idle_secs >= 1200);
+                let need_episodes = !entry.initialized || entry.episodes_dirty;
                 if !need_stable && !need_episodes {
                     entry.last_chat_ts = now_ts;
                     let stable = (!entry.stable_block.is_empty()).then(|| entry.stable_block.clone());
@@ -431,20 +425,20 @@ impl BridgeService {
         };
 
         let mut cache = lock_unpoisoned(&self.frozen_layer1);
-        let (s_dirty, s_force, e_dirty, e_force, next_ver) = match cache.get(scope) {
+        let (s_dirty, s_force, e_dirty, next_ver) = match cache.get(scope) {
             Some(cur) if Some(cur.version) != seen_version => (
-                cur.stable_dirty, cur.stable_force_refresh,
-                cur.episodes_dirty, cur.episodes_force_refresh,
+                cur.stable_dirty,
+                cur.stable_force_refresh,
+                cur.episodes_dirty,
                 cur.version,
             ),
             Some(cur) => (
                 if refresh_stable { false } else { cur.stable_dirty },
                 if refresh_stable { false } else { cur.stable_force_refresh },
                 if refresh_episodes { false } else { cur.episodes_dirty },
-                if refresh_episodes { false } else { cur.episodes_force_refresh },
                 cur.version,
             ),
-            None => (false, false, false, false, 1),
+            None => (false, false, false, 1),
         };
         cache.insert(
             scope.to_string(),
@@ -458,7 +452,6 @@ impl BridgeService {
                 stable_dirty: s_dirty,
                 stable_force_refresh: s_force,
                 episodes_dirty: e_dirty,
-                episodes_force_refresh: e_force,
                 version: next_ver,
                 initialized: true,
             },

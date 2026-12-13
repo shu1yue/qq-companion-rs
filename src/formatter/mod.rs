@@ -9,8 +9,8 @@ pub use voice::{
 use crate::models::{FormattedReply, TriggerKind};
 use crate::util::truncate_chars;
 use sanitize::{
-    collapse_spaces_preserving_code, looks_like_bullet_essay, strip_ai_em_dashes, strip_doubao_tics,
-    strip_internal_placeholders, strip_qq_markdown_noise, strip_qwen_customer_service_tail,
+    collapse_spaces_preserving_code, looks_like_bullet_essay, strip_ai_em_dashes,
+    strip_internal_placeholders, strip_markdown_hr_and_assistant_tail, strip_qq_markdown_noise,
     strip_think_blocks, strip_trailing_period,
 };
 
@@ -52,10 +52,9 @@ pub fn sanitize_and_format_reply(
 
     let no_placeholders = strip_internal_placeholders(trimmed);
     let cleaned = strip_qq_markdown_noise(no_placeholders.trim());
-    let no_cs_tail = strip_qwen_customer_service_tail(cleaned.trim());
+    let no_cs_tail = strip_markdown_hr_and_assistant_tail(cleaned.trim());
     let no_em_dash = strip_ai_em_dashes(no_cs_tail.trim());
-    let de_oiled = strip_doubao_tics(no_em_dash.trim(), trigger);
-    let final_clean = collapse_spaces_preserving_code(de_oiled.trim());
+    let final_clean = collapse_spaces_preserving_code(no_em_dash.trim());
     let cleaned_trimmed = final_clean.trim();
     if cleaned_trimmed.is_empty() {
         return FormattedReply::Silent;
@@ -305,14 +304,15 @@ mod tests {
     }
 
     #[test]
-    fn preserves_inline_backticks_and_fixes_hahaha_tail() {
-        let raw = "传 `**kwargs` 和 2**10 都没事，笑死我了哈哈哈哈";
+    fn preserves_inline_backticks_and_natural_laughter() {
+        let raw = "好家伙，传 `**kwargs` 和 2**10 都没事，笑死我了哈哈哈哈。";
         let res = sanitize_and_format_reply(raw, TriggerKind::GroupMention, 2, 600, 0, &[]);
         match res {
             FormattedReply::Reply(segs) => {
                 assert!(segs[0].contains("`**kwargs`"));
                 assert!(segs[0].contains("2**10"));
-                assert!(!segs[0].ends_with('哈'), "got: {}", segs[0]);
+                assert!(segs[0].starts_with("好家伙"), "不再硬剪自然开头词: {}", segs[0]);
+                assert!(segs[0].ends_with("哈哈哈哈"), "不再硬剪自然笑声但仍剥离句末句号: {}", segs[0]);
             }
             other => panic!("unexpected {other:?}"),
         }

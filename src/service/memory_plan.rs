@@ -2,16 +2,17 @@ use super::heuristics::{
     contains_banned_owner_label, contains_pii, is_invalid_non_alias_note, is_memory_meta_chatter,
 };
 use super::memory_guard::{
-    is_blocked_note_fields, is_blocked_profile_fields, is_cross_user_summary_bleed,
-    is_invalid_alias_note, is_peer_bot_misattributed_to_self, normalize_distilled_note_topic_key,
-    record_accepted_profile_in_place, sanitize_combined_aliases,
-    scrub_cross_user_alias_claims_in_summary,
+    is_blocked_note_fields, is_blocked_profile_fields, is_invalid_alias_note,
+    is_peer_bot_misattributed_to_self, normalize_distilled_note_topic_key,
+    normalize_summary_for_similarity, record_accepted_profile_in_place, sanitize_combined_aliases,
+    scrub_cross_user_alias_claims_in_summary, split_alias_tokens, strip_impression_tail,
+    NoteAliasGuard,
 };
 use super::BridgeService;
 use crate::config::BridgeConfig;
 use crate::store::{
-    normalize_relation_node, DistillCommitPlan, MemoryNoteWrite, MemoryProfileRecord,
-    MemoryProfileWrite, MemoryRelationWrite, BOT_RELATION_NODE,
+    normalize_relation_node, DistillCommitPlan, MemoryNoteRecord, MemoryNoteWrite,
+    MemoryProfileRecord, MemoryProfileWrite, MemoryRelationWrite, BOT_RELATION_NODE,
 };
 use crate::util::lock_unpoisoned;
 use crate::vcp::DistilledMemoryBatch;
@@ -172,7 +173,7 @@ impl BridgeService {
                 .find(|ep| ep.user_id == uid)
                 .map(|ep| ep.aliases.as_str())
                 .unwrap_or("");
-            let note_guard = super::deep_distill::collect_note_alias_guard(
+            let note_guard = collect_note_alias_guard(
                 uid,
                 &p.display_name,
                 &existing_profiles,
@@ -325,4 +326,132 @@ pub(super) fn is_allowed_profile_uid(uid: &str, cfg: &BridgeConfig) -> bool {
         && uid != cfg.bot_qq
         && !cfg.peer_bot_qq.contains(uid)
         && !cfg.blocked_bot_qq.contains(uid)
+}
+
+/// 跨表反查 `memory_notes` 中 `称呼:<外号>` 的明确归属：
+/// - `claimed_by_others`：明确归属其他群友的外号（拦截其写入或滞留到当前群友档案）；
+/// - `owned_by_self`：明确归属当前群友的外号（允许真主人从被误贴的旧档案中正常认领回来）。
+pub(super) fn collect_note_alias_guard(
+    target_uid: &str,
+    own_display_name: &str,
+    existing_profiles: &[MemoryProfileRecord],
+    existing_notes: &[MemoryNoteRecord],
+) -> NoteAliasGuard {
+    let mut own_cues: Vec<String> = Vec::new();
+    if !target_uid.trim().is_empty() {
+        own_cues.push(target_uid.trim().to_ascii_lowercase());
+    }
+    let own_dn = own_display_name.trim().to_ascii_lowercase();
+    if own_dn.chars().count() >= 2 {
+        own_cues.push(own_dn);
+    }
+    let mut other_cues: Vec<String> = Vec::new();
+    for p in existing_profiles {
+        let is_self = p.user_id == target_uid;
+        let dst = if is_self { &mut own_cues } else { &mut other_cues };
+        let dn = p.display_name.trim().to_ascii_lowercase();
+        if dn.chars().count() >= 2 {
+            dst.push(dn);
+        }
+        if !is_self {
+            for tok in split_alias_tokens(&p.aliases) {
+                let low = tok.to_ascii_lowercase();
+                if (!low.is_ascii() && low.chars().count() >= 2) || low.chars().count() >= 4 {
+                    dst.push(low);
+                }
+            }
+        }
+    }
+    let mut guard = NoteAliasGuard::default();
+    for note in existing_notes {
+        let Some(term) = note
+            .topic_key
+            .trim()
+            .strip_prefix("称呼:")
+            .or_else(|| note.topic_key.trim().strip_prefix("称呼："))
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+        else {
+            continue;
+        };
+        let content_low = note.content.to_ascii_lowercase();
+        let mentions_self = own_cues.iter().any(|c| content_low.contains(c));
+        let mentions_other = other_cues.iter().any(|c| content_low.contains(c));
+        if mentions_other && !mentions_self {
+            guard.claimed_by_others.push(term.to_ascii_lowercase());
+        } else if mentions_self && !mentions_other {
+            guard.owned_by_self.push(term.to_ascii_lowercase());
+        }
+    }
+    guard
+}
+
+/// 检测蒸馏模型是否把其他群友的档案简介整段套模板串写到了当前群友头上：
+/// 先剥离末尾通用“相处印象”段，再同时校验单向重合度与对称 Jaccard，防止正常共同爱好群友被误杀。
+pub(super) fn is_cross_user_summary_bleed(
+    candidate_summary: &str,
+    target_uid: &str,
+    existing_profiles: &[MemoryProfileRecord],
+    batch_accepted: &[(String, String)],
+) -> bool {
+    let cand_norm = normalize_summary_for_similarity(strip_impression_tail(candidate_summary));
+    if cand_norm.chars().count() < 24 {
+        return false;
+    }
+    let cand_bg = char_bigrams(&cand_norm);
+    if cand_bg.len() < 18 {
+        return false;
+    }
+    let matches_other = |other_uid: &str, other_summary: &str| -> bool {
+        if other_uid == target_uid {
+            return false;
+        }
+        let other_norm = normalize_summary_for_similarity(strip_impression_tail(other_summary));
+        if other_norm.chars().count() < 24 {
+            return false;
+        }
+        let other_bg = char_bigrams(&other_norm);
+        let min_len = cand_bg.len().min(other_bg.len());
+        if min_len < 18 {
+            return false;
+        }
+        let shared = cand_bg.intersection(&other_bg).count();
+        let union = cand_bg.len() + other_bg.len() - shared;
+        let containment = shared as f64 / min_len as f64;
+        let jaccard = if union > 0 { shared as f64 / union as f64 } else { 0.0 };
+        shared >= 18 && containment >= 0.62 && jaccard >= 0.42
+    };
+    existing_profiles
+        .iter()
+        .any(|p| matches_other(&p.user_id, &p.summary))
+        || batch_accepted
+            .iter()
+            .any(|(uid, sum)| matches_other(uid, sum))
+}
+
+fn char_bigrams(norm: &str) -> HashSet<(char, char)> {
+    let chars: Vec<char> = norm.chars().collect();
+    chars.windows(2).map(|w| (w[0], w[1])).collect()
+}
+
+/// 收集同作用域其他群友档案中长度 >= 8 的规范化具体细节分句（已剥离通用“相处印象”尾部），
+/// 用于在落盘阶段拦截短句跨人串写。
+pub(super) fn collect_other_profile_normalized_clauses(
+    target_uid: &str,
+    existing_profiles: &[MemoryProfileRecord],
+) -> HashSet<String> {
+    let mut clauses = HashSet::new();
+    for p in existing_profiles {
+        if p.user_id == target_uid {
+            continue;
+        }
+        let head = strip_impression_tail(&p.summary);
+        for raw_clause in head.split(['；', ';', '。']) {
+            let norm = normalize_summary_for_similarity(raw_clause);
+            if norm.chars().count() >= 8 {
+                clauses.insert(norm);
+            }
+        }
+    }
+    clauses
 }

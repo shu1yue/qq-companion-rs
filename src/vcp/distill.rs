@@ -3,6 +3,7 @@ use super::{is_dashscope_backend, VcpClient, VcpError};
 use crate::models::{Scene, VcpUsage};
 use crate::util::{local_fixed_offset, truncate_chars};
 use chrono::Utc;
+use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use std::time::Duration;
 use tracing::warn;
@@ -96,11 +97,7 @@ pub struct DeepRedistillBatch {
 }
 
 impl VcpClient {
-    fn resolve_distill_endpoint(
-        &self,
-        scene: Scene,
-        for_episode_fold: bool,
-    ) -> (&str, &str, String) {
+    fn resolve_distill_endpoint(&self, scene: Scene) -> (&str, &str, String) {
         let (base_url, api_key, fallback_model) = match scene {
             Scene::Private => (
                 self.cfg.vcp_private_base_url.as_str(),
@@ -117,7 +114,6 @@ impl VcpClient {
             &self.cfg.memory_distill_model,
             base_url,
             fallback_model,
-            for_episode_fold,
         );
         (base_url, api_key, distill_model)
     }
@@ -131,7 +127,7 @@ impl VcpClient {
         transcript: &str,
         explicit: bool,
     ) -> Result<(DistilledMemoryBatch, VcpUsage), VcpError> {
-        let (base_url, api_key, distill_model) = self.resolve_distill_endpoint(scene, false);
+        let (base_url, api_key, distill_model) = self.resolve_distill_endpoint(scene);
         let is_ds = is_dashscope_backend(base_url, &distill_model);
 
         let today_date = Utc::now()
@@ -235,7 +231,7 @@ impl VcpClient {
         bot_name: &str,
         transcript: &str,
     ) -> Result<(FoldedEpisodeBatch, VcpUsage), VcpError> {
-        let (base_url, api_key, distill_model) = self.resolve_distill_endpoint(scene, true);
+        let (base_url, api_key, distill_model) = self.resolve_distill_endpoint(scene);
         let is_ds = is_dashscope_backend(base_url, &distill_model);
 
         let sys = format!(
@@ -376,18 +372,19 @@ impl VcpClient {
     }
 }
 
-pub fn parse_deep_redistill_json(raw: &str) -> Option<DeepRedistillBatch> {
+fn parse_json_object_with_any_key<T: DeserializeOwned>(
+    raw: &str,
+    required_any_keys: &[&str],
+    log_label: &str,
+) -> Option<T> {
     let stripped = strip_code_fences(raw);
-    let try_parse = |s: &str| -> Option<DeepRedistillBatch> {
+    let try_parse = |s: &str| -> Option<T> {
         let val: serde_json::Value = serde_json::from_str(s).ok()?;
         let obj = val.as_object()?;
-        if !obj.contains_key("profiles")
-            && !obj.contains_key("notes")
-            && !obj.contains_key("delete_note_keys")
-        {
+        if !required_any_keys.iter().any(|k| obj.contains_key(*k)) {
             return None;
         }
-        serde_json::from_value::<DeepRedistillBatch>(val).ok()
+        serde_json::from_value::<T>(val).ok()
     };
     if let Some(parsed) = try_parse(stripped) {
         return Some(parsed);
@@ -401,9 +398,17 @@ pub fn parse_deep_redistill_json(raw: &str) -> Option<DeepRedistillBatch> {
     }
     warn!(
         raw_preview = %flatten_log_preview(raw, 240),
-        "旗舰深度记忆重炼 JSON 解析失败"
+        "{log_label} JSON 解析失败"
     );
     None
+}
+
+pub fn parse_deep_redistill_json(raw: &str) -> Option<DeepRedistillBatch> {
+    parse_json_object_with_any_key(
+        raw,
+        &["profiles", "notes", "delete_note_keys"],
+        "旗舰深度记忆重炼",
+    )
 }
 
 fn strip_code_fences(raw: &str) -> &str {
@@ -418,60 +423,15 @@ fn strip_code_fences(raw: &str) -> &str {
 }
 
 pub fn parse_distilled_memory_json(raw: &str) -> Option<DistilledMemoryBatch> {
-    let stripped = strip_code_fences(raw);
-    let try_parse = |s: &str| -> Option<DistilledMemoryBatch> {
-        let val: serde_json::Value = serde_json::from_str(s).ok()?;
-        let obj = val.as_object()?;
-        if !obj.contains_key("profiles")
-            && !obj.contains_key("notes")
-            && !obj.contains_key("relations")
-        {
-            return None;
-        }
-        serde_json::from_value::<DistilledMemoryBatch>(val).ok()
-    };
-    if let Some(parsed) = try_parse(stripped) {
-        return Some(parsed);
-    }
-    if let (Some(start), Some(end)) = (stripped.find('{'), stripped.rfind('}')) {
-        if end > start {
-            if let Some(parsed) = try_parse(&stripped[start..=end]) {
-                return Some(parsed);
-            }
-        }
-    }
-    warn!(
-        raw_preview = %flatten_log_preview(raw, 240),
-        "后台长期记忆提炼 JSON 解析失败"
-    );
-    None
+    parse_json_object_with_any_key(
+        raw,
+        &["profiles", "notes", "relations"],
+        "后台长期记忆提炼",
+    )
 }
 
 pub fn parse_folded_episode_json(raw: &str) -> Option<FoldedEpisodeBatch> {
-    let stripped = strip_code_fences(raw);
-    let try_parse = |s: &str| -> Option<FoldedEpisodeBatch> {
-        let val: serde_json::Value = serde_json::from_str(s).ok()?;
-        let obj = val.as_object()?;
-        if !obj.contains_key("episode") {
-            return None;
-        }
-        serde_json::from_value::<FoldedEpisodeBatch>(val).ok()
-    };
-    if let Some(parsed) = try_parse(stripped) {
-        return Some(parsed);
-    }
-    if let (Some(start), Some(end)) = (stripped.find('{'), stripped.rfind('}')) {
-        if end > start {
-            if let Some(parsed) = try_parse(&stripped[start..=end]) {
-                return Some(parsed);
-            }
-        }
-    }
-    warn!(
-        raw_preview = %flatten_log_preview(raw, 240),
-        "热窗溢出阶段记忆胶囊 JSON 解析失败"
-    );
-    None
+    parse_json_object_with_any_key(raw, &["episode"], "热窗溢出阶段记忆胶囊")
 }
 
 fn flatten_log_preview(raw: &str, max_chars: usize) -> String {
@@ -483,7 +443,6 @@ fn resolve_distill_model_name(
     configured: &str,
     base_url: &str,
     fallback_model: &str,
-    _for_episode_fold: bool,
 ) -> String {
     let trimmed = configured.trim();
     if !trimmed.is_empty() {
@@ -503,19 +462,19 @@ mod tests {
     fn dashscope_empty_distill_model_defaults_to_plus_for_memory_and_episode() {
         let ds_url = "https://dashscope.aliyuncs.com/compatible-mode";
         assert_eq!(
-            resolve_distill_model_name("", ds_url, "qwen4-max", false),
+            resolve_distill_model_name("", ds_url, "qwen4-max"),
             "qwen3.7-plus"
         );
         assert_eq!(
-            resolve_distill_model_name("   ", ds_url, "qwen4-max", true),
+            resolve_distill_model_name("   ", ds_url, "qwen4-max"),
             "qwen3.7-plus"
         );
         assert_eq!(
-            resolve_distill_model_name("qwen3.7-flash", ds_url, "qwen4-max", false),
+            resolve_distill_model_name("qwen3.7-flash", ds_url, "qwen4-max"),
             "qwen3.7-flash"
         );
         assert_eq!(
-            resolve_distill_model_name("", "https://example.com/v1", "custom-model", false),
+            resolve_distill_model_name("", "https://example.com/v1", "custom-model"),
             "custom-model"
         );
     }

@@ -54,7 +54,6 @@ pub(super) fn resolve_chat_route<'a>(
                     trigger,
                     effective_text,
                     has_real_images || has_video_notes,
-                    cfg.enable_web_search,
                     &cfg.vcp_group_agent,
                     &cfg.vcp_group_casual_agent,
                 )
@@ -79,8 +78,7 @@ pub(super) fn resolve_chat_route<'a>(
         (false, None)
     };
 
-    let ds_enable_web = cfg.enable_web_search
-        && should_enable_dashscope_search(scene, trigger, effective_text, has_real_images);
+    let ds_enable_web = cfg.enable_web_search;
 
     // 关键优化：
     // 1) GroupRandom 永不强锁第 0 轮 web_search，避免未点名水群硬触发 2 轮工具调用；
@@ -116,7 +114,6 @@ pub fn select_dashscope_group_model(
     trigger: TriggerKind,
     effective_text: &str,
     has_real_images: bool,
-    _enable_web_search: bool,
     pro_model: &str,
     casual_model: &str,
 ) -> String {
@@ -162,15 +159,6 @@ pub(super) fn should_enable_dashscope_thinking(
     DEEP_HINTS.iter().any(|kw| t.contains(kw))
 }
 
-pub(super) fn should_enable_dashscope_search(
-    _scene: Scene,
-    _trigger: TriggerKind,
-    _text: &str,
-    _has_images: bool,
-) -> bool {
-    true
-}
-
 pub(super) fn should_force_web_search(
     ds_enable_web: bool,
     trigger: TriggerKind,
@@ -196,24 +184,11 @@ mod tests {
 
     #[test]
     fn dashscope_autonomous_search_and_hybrid_routing() {
-        assert!(should_enable_dashscope_search(
-            Scene::Group,
-            TriggerKind::GroupMention,
-            "多龙现在带几张含羞苞",
-            false
-        ));
-        assert!(should_enable_dashscope_search(
-            Scene::Group,
-            TriggerKind::GroupMention,
-            "图上都是谁",
-            true
-        ));
         assert_eq!(
             select_dashscope_group_model(
                 TriggerKind::GroupMention,
                 "多龙现在带几张含羞苞",
                 false,
-                true,
                 "qwen4-max",
                 "qwen3.7-plus"
             ),
@@ -224,7 +199,6 @@ mod tests {
                 TriggerKind::GroupMention,
                 "帮我对比一下RTX 5080和4090优缺点？",
                 false,
-                true,
                 "qwen4-max",
                 "qwen3.7-plus"
             ),
@@ -234,7 +208,6 @@ mod tests {
             select_dashscope_group_model(
                 TriggerKind::GroupMention,
                 "图上都是谁",
-                true,
                 true,
                 "qwen4-max",
                 "qwen3.7-plus"

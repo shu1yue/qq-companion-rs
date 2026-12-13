@@ -310,7 +310,7 @@ impl Store {
         Ok(out)
     }
 
-    /// 按当前发言人动态组装 Layer 3 微型关系图谱（自身与 Bot 的关系 + 1～2 跳最热邻近群友关系，上限 3 行，零缓存击穿）。
+    /// 按当前发言人动态组装 Layer 3 微型关系图谱（自身与 Bot 的关系 + 最多 2 条 1 跳直连群友关系，零缓存击穿）。
     pub fn build_speaker_relation_context(
         &self,
         scope: &str,
@@ -361,9 +361,7 @@ impl Store {
             b.3.cmp(&a.3)
                 .then_with(|| b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal))
         });
-        let mut one_hop_neighbors: HashSet<&str> = HashSet::new();
         for (edge, other, eff_s, _) in one_hop.iter().take(2) {
-            one_hop_neighbors.insert(*other);
             let other_name = resolve_node_label(other, &name_map);
             let eff_w = edge.effective_warmth(now_ts);
             let spk_dom = edge.dominance_from(uid, now_ts);
@@ -375,34 +373,6 @@ impl Store {
                 edge.contract,
                 note_tail
             ));
-        }
-
-        // 若本轮指向某位群友但尚无直连边，则尝试补 1 条 2 跳共同熟人桥接边
-        if lines.len() < 3 && !focus_set.is_empty() && !one_hop_neighbors.is_empty() {
-            let mut best_bridge: Option<(&str, &str, f64, &str)> = None;
-            for edge in &all_edges {
-                for &mid in &one_hop_neighbors {
-                    let Some(target) = edge.other_node(mid) else {
-                        continue;
-                    };
-                    if focus_set.contains(target) && !one_hop_neighbors.contains(target) {
-                        let s = edge.effective_strength(now_ts);
-                        if best_bridge.is_none_or(|b| s > b.2) {
-                            best_bridge = Some((mid, target, s, edge.note.as_str()));
-                        }
-                    }
-                }
-            }
-            if let Some((mid, target, s, note)) = best_bridge {
-                let mid_name = resolve_node_label(mid, &name_map);
-                let target_name = resolve_node_label(target, &name_map);
-                let note_tail = format_note_tail(note);
-                lines.push(format!(
-                    "- 经由{mid_name}关联{target_name}（{}）{}",
-                    strength_tier_label(s),
-                    note_tail
-                ));
-            }
         }
 
         if lines.is_empty() {
@@ -551,7 +521,7 @@ mod tests {
     }
 
     #[test]
-    fn ego_graph_renders_bot_edge_one_hop_and_two_hop_without_floats() {
+    fn ego_graph_renders_bot_edge_and_one_hop_without_two_hop_or_floats() {
         let tmp = TempDir::new().unwrap();
         let store = Store::open(tmp.path(), 8).unwrap();
         let t0 = 1_774_000_000i64;
@@ -585,7 +555,10 @@ mod tests {
             .expect("should build ego graph");
         assert!(block.contains("与你：") && block.contains("轻松互怼"));
         assert!(block.contains("老林(林哥)") && block.contains("市场定价"));
-        assert!(block.contains("经由老林(林哥)关联小周(周哥)"));
+        assert!(
+            !block.contains("经由") && !block.contains("小周"),
+            "主聊天不再注入 2 跳桥接关系: {block}"
+        );
         assert!(!block.contains("0.50") && !block.contains("0.35"), "绝不能把生硬浮点分数泄露给主脑: {block}");
     }
 }

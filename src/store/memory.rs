@@ -232,27 +232,11 @@ impl Store {
                 SELECT scope, topic_key, content, keywords, importance, updated_ts
                 FROM memory_notes
                 WHERE scope = ?1 AND importance >= 5
-                ORDER BY updated_ts DESC
+                ORDER BY updated_ts DESC, topic_key ASC
                 LIMIT ?2
              ) ORDER BY topic_key ASC",
         )?;
         let rows = stmt.query_map(params![scope, limit.max(1) as i64], map_note)?;
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(row?);
-        }
-        Ok(out)
-    }
-
-    fn list_all_scope_notes(&self, scope: &str) -> Result<Vec<MemoryNoteRecord>, StoreError> {
-        let conn = lock_unpoisoned(&self.conn);
-        let mut stmt = conn.prepare(
-            "SELECT scope, topic_key, content, keywords, importance, updated_ts
-             FROM memory_notes
-             WHERE scope = ?1
-             ORDER BY importance DESC, updated_ts DESC",
-        )?;
-        let rows = stmt.query_map(params![scope], map_note)?;
         let mut out = Vec::new();
         for row in rows {
             out.push(row?);
@@ -271,7 +255,7 @@ impl Store {
                 SELECT topic_key, importance, content
                 FROM memory_notes
                 WHERE scope = ?1
-                ORDER BY CASE WHEN importance >= 5 THEN 0 ELSE 1 END, updated_ts DESC
+                ORDER BY CASE WHEN importance >= 5 THEN 0 ELSE 1 END, updated_ts DESC, topic_key ASC
                 LIMIT ?2
              ) ORDER BY topic_key ASC",
         )?;
@@ -397,7 +381,7 @@ impl Store {
                 "SELECT scope, user_id, display_name, aliases, summary, updated_ts
                  FROM memory_profiles
                  WHERE scope = ?1
-                 ORDER BY updated_ts DESC
+                 ORDER BY updated_ts DESC, user_id ASC
                  LIMIT ?2",
             )?;
             let rows = stmt.query_map(params![scope, max_static_profiles.max(1) as i64], map_profile)?;
@@ -454,7 +438,7 @@ impl Store {
             return Ok(None);
         }
         let notes: Vec<MemoryNoteRecord> = self
-            .list_all_scope_notes(scope)?
+            .list_memory_notes(scope)?
             .into_iter()
             .filter(|n| !excluded_core_keys.contains(&n.topic_key))
             .collect();

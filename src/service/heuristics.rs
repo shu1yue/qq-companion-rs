@@ -93,28 +93,14 @@ pub(super) fn is_invalid_non_alias_note(
         return true;
     }
     let combined = format!("{key_trim} {content} {keywords}").to_lowercase();
-    const NOTE_ONLY_OPS_HINTS: &[&str] = &[
-        "ai studio",
-        "api成本",
-        "api开销",
-        "vertex渠道",
-        "vertex断流",
-        "vertex不可用",
-    ];
+    const NOTE_ONLY_OPS_HINTS: &[&str] = &["ai studio", "api成本", "api开销"];
     if NOTE_ONLY_OPS_HINTS.iter().any(|kw| combined.contains(kw)) {
-        return true;
-    }
-    let has_tool_ops_pair = (combined.contains("antigravity") || combined.contains("vertex"))
-        && ["额度", "渠道", "断流", "缓存", "耐用", "付费", "软件", "api", "token"]
-            .iter()
-            .any(|ctx| combined.contains(ctx));
-    if has_tool_ops_pair {
         return true;
     }
     if prefix_low.as_deref() == Some("健康") {
         let looks_like_ops = [
-            "软件", "重置", "渠道", "断流", "缓存", "api", "模型", "服务器", "vertex",
-            "ai studio", "token", "代理", "报错",
+            "软件", "重置", "渠道", "断流", "缓存", "api", "模型", "服务器", "ai studio", "token",
+            "代理", "报错",
         ]
         .iter()
         .any(|k| combined.contains(k));

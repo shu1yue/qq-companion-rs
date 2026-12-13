@@ -114,7 +114,7 @@ fn test_anti_fish_eight_legged_and_markdown_strip() {
         ])
     );
 
-    // 5) 自动清洗“赛博豆包”口癖：剥离句首“好家伙，”、句尾干笑“哈哈”与句末冷硬句号“。”，并支持 WAIT 静默
+    // 5) 保留自然开头词与自然笑声，仅剥离句末冷硬句号“。”，并支持 WAIT 静默
     let r5 = sanitize_and_format_reply(
         "好家伙，装两个大作就得连夜卸载微信了哈哈。",
         TriggerKind::GroupMention,
@@ -125,7 +125,7 @@ fn test_anti_fish_eight_legged_and_markdown_strip() {
     );
     assert_eq!(
         r5,
-        FormattedReply::Reply(vec!["装两个大作就得连夜卸载微信了".to_string()])
+        FormattedReply::Reply(vec!["好家伙，装两个大作就得连夜卸载微信了哈哈".to_string()])
     );
     assert_eq!(
         sanitize_and_format_reply("WAIT", TriggerKind::GroupFollowUp, 2, 450, 38, &cliches),

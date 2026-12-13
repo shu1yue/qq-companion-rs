@@ -1,5 +1,4 @@
 use super::{NO_REPLY_TOKEN, WAIT_TOKEN};
-use crate::models::TriggerKind;
 
 /// 仅在非 ```` ``` ```` 代码块段落折叠连续多空格，100% 保护 Python/YAML/Rust/JSON 缩进。
 pub(super) fn collapse_spaces_preserving_code(input: &str) -> String {
@@ -170,8 +169,8 @@ fn strip_raw_angle_and_cq_mentions(input: &str) -> String {
     pass2
 }
 
-/// 剥离非代码块段落中的 `---` 水平分割线与末尾短客服尾巴（限 <=80 字，绝不误斩真实多段内容）
-pub(super) fn strip_qwen_customer_service_tail(input: &str) -> String {
+/// 剥离非代码块段落中的 `---` 水平分割线与末尾短客服尾巴（限 <=55 字，绝不误斩真实多段内容）
+pub(super) fn strip_markdown_hr_and_assistant_tail(input: &str) -> String {
     const CS_TAIL_HINTS: [&str; 7] = [
         "需要我帮你",
         "需要我为你",
@@ -316,43 +315,6 @@ fn replace_prose_em_dashes(text: &str) -> String {
     }
     out.push_str(rest);
     out
-}
-
-/// 剥离“赛博豆包”高频口癖：句首“好家伙”与群聊句尾连续干笑“哈哈/哈哈哈/哈哈哈哈”（绝不残留单个“哈”，且不误伤“娃哈哈”）
-pub(super) fn strip_doubao_tics(input: &str, trigger: TriggerKind) -> String {
-    if input.contains("```") {
-        return input.to_string();
-    }
-    let mut s = input.trim().to_string();
-    for prefix in ["好家伙，", "好家伙,", "好家伙！", "好家伙 ", "好家伙"] {
-        if let Some(rest) = s.strip_prefix(prefix) {
-            let trimmed_rest = rest.trim_start_matches(['，', ',', '！', '!', ' ']);
-            if !trimmed_rest.is_empty() {
-                s = trimmed_rest.to_string();
-                break;
-            }
-        }
-    }
-    s = strip_trailing_period(&s);
-
-    if trigger != TriggerKind::PrivateChat && s.chars().count() >= 7 {
-        let without_punct = s.trim_end_matches(['~', '～', '！', '!', ' ']);
-        let ha_count = without_punct.chars().rev().take_while(|&c| c == '哈').count();
-        if ha_count >= 2 && !without_punct.ends_with("娃哈哈") {
-            let trim_bytes: usize = without_punct
-                .chars()
-                .rev()
-                .take(ha_count)
-                .map(char::len_utf8)
-                .sum();
-            let stem = without_punct[..without_punct.len() - trim_bytes]
-                .trim_end_matches(['，', ',', ' ', '。']);
-            if stem.chars().count() >= 4 && !stem.ends_with('娃') {
-                s = stem.to_string();
-            }
-        }
-    }
-    s
 }
 
 pub(super) fn strip_trailing_period(input: &str) -> String {

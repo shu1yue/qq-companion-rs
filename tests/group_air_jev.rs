@@ -144,7 +144,7 @@ async fn test_group_followup_window_and_quote_reply() {
 
     // 5) 过了 5 分钟（冷却结束），测试前置判别器返回 WAIT 一票关窗 + 引用回复机器人识别
     fake_now.fetch_add(300, Ordering::SeqCst);
-    grp_vcp.enqueue_reply("现在点外卖还来得及哈哈。"); // 顺便验证句尾“哈哈。”被自动剃掉！
+    grp_vcp.enqueue_reply("现在点外卖还来得及哈哈。"); // 顺便验证句尾冷硬句号“。”被剃掉、自然笑声保留
     ws.send_event(json!({
         "post_type": "message", "message_type": "group", "group_id": 70001,
         "message_id": "fu_6_quote_bot", "user_id": 20003, "time": fake_now.load(Ordering::SeqCst),
@@ -157,7 +157,7 @@ async fn test_group_followup_window_and_quote_reply() {
     let r_quote = ws.recv_outbound().await;
     assert_eq!(
         r_quote["params"]["message"][0]["data"]["text"],
-        "现在点外卖还来得及"
+        "现在点外卖还来得及哈哈"
     );
 
     // 紧接着路人乙聊无关话题 -> 模型自主返回 <NO_REPLY> -> 静默收声不外发！

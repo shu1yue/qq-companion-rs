@@ -9,8 +9,6 @@ pub(super) const PEER_BOT_RESERVED_ALIASES: &[&str] = &[
 pub(super) const SELF_BOT_RESERVED_ALIASES: &[&str] = &["小星", "星澜"];
 const GENERIC_NON_ALIAS_TERMS: &[&str] = &[
     "好姐妹", "姐妹", "兄弟", "哥们", "人类", "群友", "群主", "管理员", "机器人", "伙伴",
-    "冰箱", "冰箱贴", "周边", "壁纸", "手办", "显卡", "快递", "显示器", "电脑", "手机",
-    "耳机", "键盘", "鼠标", "椅子", "人体椅", "空调", "奶茶", "咖啡", "火锅", "蛋糕",
 ];
 const TRANSIENT_SUMMARY_PHRASES: &[&str] = &[
     "本次聊天", "本次对话", "今天刚刚", "刚在群里", "刚才在群里",
@@ -271,45 +269,6 @@ pub(super) fn is_peer_bot_focused_text(
         .filter(|n| !n.is_empty())
         .any(|n| lower.contains(&n))
         || EXTRA_PEER_BOT_TOKENS.iter().any(|k| lower.contains(k))
-        || contains_standalone_ascii_g(&lower)
-}
-
-fn contains_standalone_ascii_g(lower: &str) -> bool {
-    let chars: Vec<char> = lower.chars().collect();
-    for (idx, &ch) in chars.iter().enumerate() {
-        if ch != 'g' {
-            continue;
-        }
-        let prev = idx.checked_sub(1).and_then(|i| chars.get(i).copied());
-        let next = chars.get(idx + 1).copied();
-        if prev.is_some_and(|c| c.is_ascii_alphanumeric())
-            || next.is_some_and(|c| c.is_ascii_alphanumeric())
-        {
-            continue;
-        }
-        if next.is_some_and(|c| {
-            matches!(
-                c,
-                '胖' | '了' | '盘' | '点' | '位' | '卡' | '挡' | '档' | '线' | '杯' | '力' | '值'
-                    | '声' | '级'
-            )
-        }) {
-            continue;
-        }
-        let has_peer_cue = prev.is_some_and(|c| {
-            matches!(
-                c,
-                '的' | '问' | '叫' | '找' | '让' | '把' | '给' | '跟' | '和' | '对' | '向' | '小'
-                    | '老' | '阿' | '那' | '这' | '个' | '下' | '着' | '被' | '夸' | '骂' | '怼'
-                    | '踢' | '喊' | '拉' | '看' | '逗' | ' '
-            )
-        }) || (prev.is_none() && next.is_none())
-            || (prev.is_none() && next == Some(' '));
-        if has_peer_cue {
-            return true;
-        }
-    }
-    false
 }
 
 /// 防止蒸馏模型在多人混聊时把 B 群友已有的专属外号或同行/自身 Bot 别名串写进 A 群友的 `aliases`。
@@ -496,7 +455,7 @@ pub(super) fn scrub_cross_user_alias_claims_in_summary(
     };
 
     let other_cloned_clauses =
-        super::deep_distill::collect_other_profile_normalized_clauses(target_uid, existing_profiles);
+        super::memory_plan::collect_other_profile_normalized_clauses(target_uid, existing_profiles);
     let mut kept_clauses: Vec<&str> = Vec::new();
     for raw_clause in head.split(['；', ';', '。']) {
         let clause = raw_clause.trim();
@@ -544,8 +503,6 @@ fn is_peer_bot_interaction_clause(
             .any(|n| !n.trim().is_empty() && lower.contains(&n.trim().to_ascii_lowercase()));
     mentions_peer && PEER_BOT_INTERACTION_VERBS.iter().any(|v| lower.contains(v))
 }
-
-pub(super) use super::deep_distill::is_cross_user_summary_bleed;
 
 pub(super) fn strip_impression_tail(s: &str) -> &str {
     let anchor = s
@@ -709,9 +666,9 @@ mod tests {
             "明明"
         );
         let leaked_other = "人类群友，爱玩梗。备考省考与事业编，近期热衷炒股及育儿话题，近期晒出外设报价。相处印象：爱接梗玩梗的活跃群友";
-        assert!(is_cross_user_summary_bleed(leaked_other, "20003", &existing, &[]));
-        assert!(!is_cross_user_summary_bleed(leaked_other, "20001", &existing, &[]));
-        assert!(!is_cross_user_summary_bleed(
+        assert!(super::super::memory_plan::is_cross_user_summary_bleed(leaked_other, "20003", &existing, &[]));
+        assert!(!super::super::memory_plan::is_cross_user_summary_bleed(leaked_other, "20001", &existing, &[]));
+        assert!(!super::super::memory_plan::is_cross_user_summary_bleed(
             "人类群友，爱玩梗。喜欢摄影与户外徒步，经常分享数码外设评测。相处印象：爱接梗玩梗的活跃群友",
             "20003",
             &existing,
@@ -799,13 +756,6 @@ mod tests {
         assert!(is_invalid_alias_note("称呼:谁说我不懂？", "群友随口反问句", &peer_names));
         assert!(is_invalid_alias_note("称呼:电子榨菜", "网络流行语，指下饭视频", &peer_names));
         assert!(!is_invalid_alias_note("称呼:老陈", "群友阿陈的常用外号", &peer_names));
-
-        assert!(is_peer_bot_focused_text("小心眼的g又记仇了", &bot_aliases, &peer_names));
-        assert!(is_peer_bot_focused_text("让g来评评理", &bot_aliases, &peer_names));
-        assert!(!is_peer_bot_focused_text("5g信号今天怎么这么差", &bot_aliases, &peer_names));
-        assert!(!is_peer_bot_focused_text("g胖夏促又打折了", &bot_aliases, &peer_names));
-        assert!(!is_peer_bot_focused_text("这把彻底g了", &bot_aliases, &peer_names));
-        assert!(!is_peer_bot_focused_text("我的g盘空间快满了", &bot_aliases, &peer_names));
     }
 
     #[test]
@@ -838,7 +788,7 @@ mod tests {
             importance: 4,
             updated_ts: 0,
         }];
-        let guard_for_other = super::super::deep_distill::collect_note_alias_guard(
+        let guard_for_other = super::super::memory_plan::collect_note_alias_guard(
             "20002",
             "阿明",
             &profiles,
@@ -858,7 +808,7 @@ mod tests {
             ),
             "明明、老明"
         );
-        let guard_for_owner = super::super::deep_distill::collect_note_alias_guard(
+        let guard_for_owner = super::super::memory_plan::collect_note_alias_guard(
             "20001",
             "阿哲",
             &profiles,
@@ -956,7 +906,7 @@ mod tests {
 
         assert_eq!(
             strip_conflicting_aliases(
-                "老林、林哥、冰箱、冰箱贴、手办、周边、壁纸",
+                "老林、林哥、群友、伙伴、机器人",
                 "20007",
                 "阿林",
                 &existing,
@@ -966,7 +916,7 @@ mod tests {
             ),
             "老林、林哥"
         );
-        assert!(is_invalid_alias_note("称呼:冰箱", "群友讨论冰箱贴周边", &peer_names));
+        assert!(is_invalid_alias_note("称呼:机器人", "群里对机器人的泛称", &peer_names));
     }
 
     #[test]
@@ -1027,9 +977,9 @@ mod tests {
             &blocked
         ));
         assert!(is_invalid_non_alias_note(
-            "健康:渠道重置异常",
-            "Vertex渠道断流切AI Studio付费层级",
-            "vertex,重置",
+            "健康:服务重置异常",
+            "软件提前重置，API渠道断流",
+            "软件,重置",
             &peers,
             &blocked
         ));

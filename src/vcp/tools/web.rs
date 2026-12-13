@@ -24,13 +24,13 @@ pub(super) fn web_search_schema() -> Value {
         "type": "function",
         "function": {
             "name": "web_search",
-            "description": "使用真实 Google（默认并发 Google News 实时快讯）实时联网核实新闻、赛果、发售日、版本数据、冷门热梗或科技动态。搜词原则：1) 未点名具体对象时用中性开放词，绝不把旧记忆猜的答案塞进搜索框；2) 2~4 个最精简核心词，核实官宣/发售日/跳票时别堆砌“官宣/发售日/完整年份”等修饰词（留“作品或主体 + 关键日期或数字”即可），查国内疑似删帖突发可加“视频/X/辟谣”；3) 中文首轮未搜到最新一手消息时，无论是否国产作品，次轮直接改搜英文原名 + 核心词抓外媒/Steam/X 首发索引；4) 查生僻热梗时英文双引号仅框 2~3 字核心词根；5) 查今日/突发快讯传 time_range=day，查近期电竞/体育赛果须核对当届年份、举办地与赛段并传 time_range=day 或 week，切忌错引往届旧赛果。",
+            "description": "联网搜索实时新闻、赛果、发售日、版本数据、冷门热梗或科技动态（并发网页与新闻快讯）。请用 2~4 个中性核心实词，不要把猜测答案塞进搜索词；查今日突发传 time_range=day，近期赛果传 day/week 并核对年份赛段；若中文结果不足且仍有剩余工具轮次，可换英文原名补搜。",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "query": {
                         "type": "string",
-                        "description": "精准简洁的 3~5 个核心实词（严禁堆砌长句）"
+                        "description": "精准简洁的 2~4 个核心实词（避免堆砌长句与修饰词）"
                     },
                     "time_range": {
                         "type": "string",
@@ -89,7 +89,7 @@ pub(super) async fn execute_web_search(
     if query.is_empty() {
         return ToolCallOutput {
             call_id,
-            content: "（搜索词为空，请提供 3~5 个有效关键词）".to_string(),
+            content: "（搜索词为空，请提供 2~4 个有效关键词）".to_string(),
             discovered_urls: Vec::new(),
             relay_usage: VcpUsage::default(),
         };
