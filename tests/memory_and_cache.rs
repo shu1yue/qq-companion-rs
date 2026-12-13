@@ -910,7 +910,7 @@ async fn test_v4_memory_distill_engine_watermark_density_model_sorting_and_guard
         "超 220 字截断必须优先裁剪前半段并完整保留末尾相处印象: {truncated}"
     );
 
-    // D) 低信息密度批次 (< 12 条有效人类消息) -> 自动推进水位线且 0 次 LLM 调用！
+    // D) 低信息密度批次 (< 12 条有效人类消息) -> 同行 Bot 不计入 pending_count，15 条低密度人类消息触发水位线推进且 0 次 LLM 调用！
     let svc1 = BridgeService::new(cfg.clone(), store.clone())
         .unwrap()
         .with_test_hooks(
@@ -918,10 +918,10 @@ async fn test_v4_memory_distill_engine_watermark_density_model_sorting_and_guard
             Arc::new(|_| Some(0.99)),
             Duration::from_secs(2),
         );
-    for i in 1..=15 {
+    for i in 1..=20 {
         let (uid, content) = if i <= 5 {
             (77777, "同行机器人的长句子也不算有效人类消息")
-        } else if i <= 10 {
+        } else if i <= 15 {
             (20001, "哈哈哈") // <= 3 字极短水词
         } else {
             (20002, "[CQ:image,file=meme.png,sub_type=1]") // 纯表情包占位
@@ -944,7 +944,7 @@ async fn test_v4_memory_distill_engine_watermark_density_model_sorting_and_guard
         "低信息密度批次（< 12 条有效人类消息）必须跳过 LLM 提炼调用"
     );
     let st_after_low = store.get_memory_distill_state("group_70001").unwrap();
-    assert!(st_after_low.last_msg_id >= 15, "低密度批次应推进水位线");
+    assert!(st_after_low.last_msg_id >= 20, "低密度批次应推进水位线");
     assert_eq!(st_after_low.pending_count, 0, "低密度批次应清零 pending_count");
     drop(svc1);
 

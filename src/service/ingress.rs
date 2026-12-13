@@ -404,8 +404,9 @@ impl BridgeService {
             if !is_peer_bot {
                 self.buffer.record_human_activity(gid, step_ts);
             }
-            // 若用户本条是显式“记住”请求，跳过入站自动提炼，交由回复后的 explicit=true 专程提炼（防低有效消息批提前推走水位线）
-            if !super::heuristics::wants_explicit_remember(&msg.text) {
+            // 仅真实人类消息计入蒸馏待处理计数（同行 Bot 仅作语境不空触发蒸馏），
+            // 若用户本条是显式“记住”请求，跳过入站自动提炼，交由回复后的 explicit=true 专程提炼
+            if !is_peer_bot && !super::heuristics::wants_explicit_remember(&msg.text) {
                 self.note_group_message_for_memory(gid);
             }
         }

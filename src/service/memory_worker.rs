@@ -194,11 +194,11 @@ impl BridgeService {
                     .memory_distill_batch_size
                     .clamp(2, MIN_SUBSTANTIVE_HUMAN_MSGS_FOR_AUTO_DISTILL);
 
+                let human_consumed = rows.iter().filter(|r| {
+                    !r.is_bot_self && !svc.cfg.peer_bot_qq.contains(&r.sender_id) && !svc.cfg.blocked_bot_qq.contains(&r.sender_id)
+                }).count();
                 let remaining = if !cur_explicit && substantive_count < min_sub {
-                    let rem = svc
-                        .store
-                        .advance_memory_distill_state_consumed(&scope, max_id, rows.len(), now_ts)
-                        .unwrap_or(0);
+                    let rem = svc.store.advance_memory_distill_state_consumed(&scope, max_id, human_consumed, now_ts).unwrap_or(0);
                     info!(
                         scope = %scope,
                         fetched = rows.len(),
@@ -255,7 +255,7 @@ impl BridgeService {
                     {
                         Ok((batch, usage)) => match svc.commit_distill_result(
                             &scope, "后台群聊长期记忆提炼", batch, &usage,
-                            &active_uids, None, rows.len(), max_id, rows.len(), cur_explicit, now_ts,
+                            &active_uids, None, rows.len(), max_id, human_consumed, cur_explicit, now_ts,
                         ) {
                             Some(rem) => rem,
                             None => {
