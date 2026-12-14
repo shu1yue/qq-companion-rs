@@ -272,7 +272,7 @@ async fn test_aliyun_jev_systemone_air_reading() {
                 let (p_bot, p_peer, p_close, p_hook) = if latest.contains("报销单") {
                     (0.08, 0.91, 0.12, 0.04)
                 } else if latest.contains("白开水煮白菜") {
-                    (0.08, 0.22, 0.04, 0.68)
+                    (0.08, 0.22, 0.04, 0.73)
                 } else if latest.contains("她嘴怎么这么损") {
                     (0.76, 0.14, 0.05, 0.45)
                 } else {
@@ -395,8 +395,8 @@ async fn test_v22_web_search_relay_and_pre_jev_debounce_with_peer_veto() {
                         // 人类 1 对 1 互聊一票否决：哪怕 hook=0.90 也必须被 peer_veto=0.85 秒毙！
                         (0.35, 0.85, 0.20, 0.90)
                     } else if latest.contains("轻度吐槽") {
-                        // hook=0.68：正常可过 0.65，但若处于发言后 90~240s 的 +0.10 惩罚期（需 >= 0.75）则被拦截！
-                        (0.10, 0.20, 0.05, 0.68)
+                        // hook=0.73：正常可过 0.70，但若处于发言后 90~240s 的 +0.10 惩罚期（需 >= 0.80）则被拦截！
+                        (0.10, 0.20, 0.05, 0.73)
                     } else {
                         (0.10, 0.20, 0.05, 0.80)
                     };

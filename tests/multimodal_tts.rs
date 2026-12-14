@@ -130,8 +130,8 @@ async fn test_multimodal_native_vision_and_voice_ptt() {
 async fn test_v21_proactive_real_photo_chime_and_sticker_block() {
     let pic_url = spawn_mock_png_server("/aram.png").await;
     let pic_url_2 = common::spawn_mock_png_server_variant("/aram2.png", b"v21_img2").await;
-    // 模拟 4 维 Jev Rubric 端点（用于激活 Jev 模式）
-    let jev_url = spawn_static_jev_systemone(0.10, 0.22, 0.05, 0.78).await;
+    // 模拟 4 维 Jev Rubric 端点（用于激活 Jev 模式，hook=0.82 可越过发言后 90~240s 的 0.70+0.10 惩罚门槛）
+    let jev_url = spawn_static_jev_systemone(0.10, 0.22, 0.05, 0.82).await;
 
     let tmp = TempDir::new().unwrap();
     let priv_vcp = MockVcpState::new("私聊");

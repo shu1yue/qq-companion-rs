@@ -512,7 +512,7 @@ impl BridgeService {
             && verdict.prob_peer_veto < 0.58
             && verdict.prob_closing < 0.45
         {
-            let base_hook = if verdict.provider == "google" { 0.66 } else { 0.65 };
+            let base_hook = if verdict.provider == "google" { 0.72 } else { 0.70 };
             let peer_topic_penalty = if is_peer_bot_focused_text(combined_eval_base, &self.cfg.bot_aliases, peer_bot_names) { 0.16 } else { 0.0 };
             if verdict.prob_open_hook >= base_hook + ctx.recent_reply_penalty + peer_topic_penalty {
                 let _ = self.store.update_state(&msg.dedup_key, "jev_funny_chime_hit", None, step_ts);

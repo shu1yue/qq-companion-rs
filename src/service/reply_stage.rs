@@ -119,6 +119,7 @@ impl BridgeService {
         &self,
         msg: &NormalizedMessage,
         trigger: TriggerKind,
+        is_peer_bot: bool,
         coalesced_msg_ids: &[String],
         vcp_ok: &VcpResult,
         quota_guard: &ReservedQuotaGuard,
@@ -144,6 +145,29 @@ impl BridgeService {
                         &vcp_ok.usage,
                         quota_guard,
                         "sender_at_other_presend_dropped",
+                        done_ts,
+                    );
+                    return true;
+                }
+                if !is_peer_bot
+                    && self.buffer.has_peer_bot_reply_since(
+                        gid,
+                        msg.timestamp,
+                        &self.cfg.peer_bot_qq,
+                        coalesced_msg_ids,
+                    )
+                {
+                    info!(
+                        msg_id = %msg.platform_message_id,
+                        elapsed_ms = elapsed_ms,
+                        "主动冒泡生成期间同行 Bot 已先回复该话题，发送前静默弃发防重复科普"
+                    );
+                    self.mark_batch_no_reply(
+                        msg,
+                        trigger,
+                        &vcp_ok.usage,
+                        quota_guard,
+                        "peer_bot_already_replied_presend_dropped",
                         done_ts,
                     );
                     return true;

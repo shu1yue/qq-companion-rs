@@ -48,10 +48,19 @@ pub fn sniff_image_mime(bytes: &[u8]) -> Option<&'static str> {
     }
 }
 
+#[derive(Debug)]
+enum ImageDownloadOutcome {
+    Ok(ResolvedImage),
+    /// 图片本身超过大小上限（严禁再向 NapCat `get_image` 回源，避免超大 base64 震断 WS 连接）。
+    TooLarge,
+    Failed,
+}
+
 /// 纯内存安全解析图片附件并转换为 `data:image/...;base64,...` URI：
 /// - 强制走 `SafeHttpClient`（DNS-pinned 防 SSRF + 手工逐跳重定向 + 有界流式读取）；
 /// - 杜绝非 TLS 报错明文 `http://` 降级泄露 rkey；
-/// - 杜绝流中途出错静默接收残缺图片。
+/// - 杜绝流中途出错静默接收残缺图片；
+/// - 命中体积超限时立刻短路放弃，绝不跌落 NapCat `get_image` 回源震断反向 WS。
 pub async fn resolve_image_attachment(
     http: &SafeHttpClient,
     ws_hub: &WsHub,
@@ -61,9 +70,13 @@ pub async fn resolve_image_attachment(
 ) -> Option<ResolvedImage> {
     if let Some(raw_url) = att.url.as_deref() {
         if raw_url.starts_with("http://") || raw_url.starts_with("https://") {
-            if let Some(mut img) = download_image_bytes(http, raw_url, max_bytes).await {
-                img.is_sticker = att.is_sticker;
-                return Some(img);
+            match download_image_bytes(http, raw_url, max_bytes).await {
+                ImageDownloadOutcome::Ok(mut img) => {
+                    img.is_sticker = att.is_sticker;
+                    return Some(img);
+                }
+                ImageDownloadOutcome::TooLarge => return None,
+                ImageDownloadOutcome::Failed => {}
             }
         }
     }
@@ -86,7 +99,9 @@ pub async fn resolve_image_attachment(
                     return Some(img);
                 }
                 if let Some(fresh_url) = fresh_http_url.as_deref() {
-                    if let Some(mut img) = download_image_bytes(http, fresh_url, max_bytes).await {
+                    if let ImageDownloadOutcome::Ok(mut img) =
+                        download_image_bytes(http, fresh_url, max_bytes).await
+                    {
                         img.is_sticker = att.is_sticker;
                         return Some(img);
                     }
@@ -148,35 +163,37 @@ async fn download_image_bytes(
     http: &SafeHttpClient,
     url: &str,
     max_bytes: usize,
-) -> Option<ResolvedImage> {
+) -> ImageDownloadOutcome {
     let (resp, _) = match http.get_with_safe_redirects(url, 3, None).await {
         Ok(pair) => pair,
         Err(err) => {
             warn!(error = %err, "安全下载 QQ 图片失败");
-            return None;
+            return ImageDownloadOutcome::Failed;
         }
     };
     if !resp.status().is_success() {
         warn!(status = resp.status().as_u16(), "下载 QQ 图片返回非 200 状态码");
-        return None;
+        return ImageDownloadOutcome::Failed;
     }
     let buf = match read_bytes_limited(resp, max_bytes).await {
         Ok(b) if !b.is_empty() => b,
-        Ok(_) => return None,
+        Ok(_) => return ImageDownloadOutcome::Failed,
         Err(NetError::BodyTooLarge { limit }) => {
-            warn!(max_bytes = limit, "QQ 图片超过大小上限，已中止下载");
-            return None;
+            warn!(max_bytes = limit, "QQ 图片超过大小上限，已中止下载且跳过 get_image 回源");
+            return ImageDownloadOutcome::TooLarge;
         }
         Err(err) => {
             warn!(error = %err, "QQ 图片流式读取中断，已拒绝残缺数据");
-            return None;
+            return ImageDownloadOutcome::Failed;
         }
     };
 
-    let mime = sniff_image_mime(&buf)?;
+    let Some(mime) = sniff_image_mime(&buf) else {
+        return ImageDownloadOutcome::Failed;
+    };
     let b64 = base64_encode(&buf);
     let sha256 = sha256_hex_b64(&b64);
-    Some(ResolvedImage {
+    ImageDownloadOutcome::Ok(ResolvedImage {
         data_uri: format!("data:{mime};base64,{b64}"),
         mime,
         byte_len: buf.len(),
@@ -257,5 +274,55 @@ mod tests {
         assert!(decode_napcat_base64_image(&bad, 1024 * 1024, false).is_none());
         let short = json!({ "base64": "ab" });
         assert!(decode_napcat_base64_image(&short, 1024 * 1024, false).is_none());
+    }
+
+    #[tokio::test]
+    async fn oversized_image_short_circuits_without_ws_get_image_fallback() {
+        use axum::{routing::get, Router};
+        use tokio::net::TcpListener;
+        use tokio::sync::mpsc;
+
+        let big_png = {
+            let mut v = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+            v.resize(2048, 0xAB);
+            v
+        };
+        let app = Router::new().route(
+            "/big.png",
+            get(move || {
+                let body = big_png.clone();
+                async move { body }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let http = SafeHttpClient::new_with_local_policy(
+            Duration::from_secs(3),
+            Duration::from_secs(5),
+            true,
+            None,
+        )
+        .unwrap();
+        let ws_hub = WsHub::new();
+        let (tx, mut rx) = mpsc::channel(4);
+        let (_conn_id, _kick_rx) = ws_hub.register_connection(tx, 1);
+
+        let att = MediaAttachment {
+            kind: crate::models::MediaKind::Image,
+            url: Some(format!("http://{addr}/big.png")),
+            file: Some("big_file_id.png".to_string()),
+            is_sticker: false,
+        };
+        let res = resolve_image_attachment(&http, &ws_hub, &att, 512, Duration::from_millis(300))
+            .await;
+        assert!(res.is_none(), "超限图片必须直接跳过");
+        assert!(
+            rx.try_recv().is_err(),
+            "命中 BodyTooLarge 后严禁再向 NapCat 发送 get_image 回源请求"
+        );
     }
 }

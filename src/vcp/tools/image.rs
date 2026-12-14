@@ -8,7 +8,7 @@ pub(super) fn reverse_image_search_schema() -> Value {
         "type": "function",
         "function": {
             "name": "reverse_image_search",
-            "description": "使用 Google Lens 对本轮附带的图片做以图搜图，识别图中人物、电竞选手、动漫/游戏角色、社区 AI 拟人二创、影视或游戏截图出处、球衣或商品款式。只要图片里出现你不认识或不确定的真人、选手、角色或出处，务必优先调用本工具核实，绝不要顺着前文聊天人名瞎猜。",
+            "description": "使用 Google Lens 对本轮附带的图片做以图搜图，用于识别确实需要确认出处或身份的人物、电竞选手、动漫/游戏角色、社区二创、影视游戏截图或商品款式。仅在对方明确追问出处、或图中有关键角色/梗必须核实才能准确回应时按需调用；普通闲聊看图能直接聊的直接聊，看不清又非必答时可直接 <NO_REPLY>，不必每张图都搜。",
             "parameters": {
                 "type": "object",
                 "properties": {

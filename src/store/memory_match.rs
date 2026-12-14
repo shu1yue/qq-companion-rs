@@ -1,6 +1,6 @@
 /// 按上限截断文本并避开在 ASCII 英文单词/数字中间腰斩（例如 `Mod` 不会截成 `Mo`），
 /// 若预算尾段附近存在干净标点边界，优先回退到标点处收口。
-fn truncate_chars_clean_boundary(s: &str, max_chars: usize) -> String {
+pub(super) fn truncate_chars_clean_boundary(s: &str, max_chars: usize) -> String {
     let trimmed = s.trim();
     if max_chars == 0 || trimmed.chars().count() <= max_chars {
         return trimmed.to_string();

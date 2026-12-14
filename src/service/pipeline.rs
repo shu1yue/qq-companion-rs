@@ -233,6 +233,7 @@ impl BridgeService {
         if self.drop_if_stale_random_reply(
             msg,
             trigger,
+            batch.is_peer_bot,
             &batch.coalesced_msg_ids,
             &vcp_ok,
             quota_guard,
@@ -331,6 +332,23 @@ impl BridgeService {
                         .update_state(&msg.dedup_key, "filtered", Some(reason), now_ts);
                     return false;
                 }
+            } else if self.buffer.has_peer_bot_reply_since(
+                gid,
+                msg.timestamp,
+                &self.cfg.peer_bot_qq,
+                &batch.coalesced_msg_ids,
+            ) {
+                info!(
+                    msg_id = %msg.platform_message_id,
+                    "未点名随机冒泡前检测到同行 Bot 已抢先回复，直接让道防撞车科普"
+                );
+                let _ = self.store.update_state(
+                    &msg.dedup_key,
+                    "filtered",
+                    Some("peer_bot_already_replied_yield"),
+                    now_ts,
+                );
+                return false;
             }
             let in_hard_cd = self
                 .buffer

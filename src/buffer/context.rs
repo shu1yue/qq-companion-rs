@@ -200,6 +200,34 @@ impl GroupContextBuffer {
             .count()
     }
 
+    /// 检测在锚点消息（`anchor_msg_ids`）之后是否已有同行 Bot 在本群发过言（严格按入站队列序判定，兼容同秒到达）。
+    pub fn has_peer_bot_reply_since(
+        &self,
+        group_id: &str,
+        since_ts: i64,
+        peer_bot_qq: &HashSet<String>,
+        anchor_msg_ids: &[String],
+    ) -> bool {
+        if peer_bot_qq.is_empty() {
+            return false;
+        }
+        let guard = lock_unpoisoned(&self.inner);
+        let Some(queue) = guard.get(group_id) else {
+            return false;
+        };
+        if let Some(anchor_pos) = queue.iter().rposition(|e| {
+            !e.message_id.is_empty() && anchor_msg_ids.iter().any(|id| id == &e.message_id)
+        }) {
+            return queue
+                .iter()
+                .skip(anchor_pos + 1)
+                .any(|e| !e.is_bot_self && peer_bot_qq.contains(&e.sender_id));
+        }
+        queue
+            .iter()
+            .any(|e| !e.is_bot_self && e.timestamp > since_ts && peer_bot_qq.contains(&e.sender_id))
+    }
+
     /// 拎出【目标发言人】在 `ref_ts` 之前 `within_secs` 秒内的最多 `max_items` 条原话（严禁抓取未来时间戳）。
     pub fn recent_sender_lines(
         &self,
@@ -458,5 +486,18 @@ mod tests {
         assert!(again.is_empty());
         let (_, explicit_ref) = buf.recent_sender_images("g1", "100", 2020, 90, false);
         assert_eq!(explicit_ref.len(), 1);
+    }
+
+    #[test]
+    fn has_peer_bot_reply_since_respects_arrival_order_even_in_same_second() {
+        let buf = GroupContextBuffer::new(10, 20, 8, "小星");
+        let peers = HashSet::from(["77777".to_string()]);
+        buf.push("g1", sample_entry(1, "p_before", "77777", 1000, "旧发言"));
+        buf.push("g1", sample_entry(2, "h_q", "100", 1000, "这支战队是什么背景"));
+        buf.push("g1", sample_entry(3, "h_other", "200", 1001, "围观一下"));
+        assert!(!buf.has_peer_bot_reply_since("g1", 1000, &peers, &["h_q".to_string()]));
+
+        buf.push("g1", sample_entry(4, "p_after", "77777", 1003, "老牌强队介绍"));
+        assert!(buf.has_peer_bot_reply_since("g1", 1000, &peers, &["h_q".to_string()]));
     }
 }

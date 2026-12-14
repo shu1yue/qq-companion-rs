@@ -1,9 +1,10 @@
 use super::memory_match::{
-    find_near_duplicate_note_row, merge_csv_tokens, truncate_profile_summary,
+    find_near_duplicate_note_row, merge_csv_tokens, truncate_chars_clean_boundary,
+    truncate_profile_summary,
 };
 use super::relations::{upsert_relation_on_conn, RelationUpsertInput};
 use super::{Store, StoreError};
-use crate::util::{lock_unpoisoned, truncate_chars};
+use crate::util::lock_unpoisoned;
 use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 
 #[derive(Debug, Clone)]
@@ -149,7 +150,7 @@ pub(super) fn upsert_note_on_conn(
         return Ok((false, 0));
     }
     let clamped_imp = write.importance.clamp(1, 5);
-    let bounded_content = truncate_chars(clean_content, 260);
+    let bounded_content = truncate_chars_clean_boundary(clean_content, 260);
     let mut target_key = clean_key.to_string();
     let mut existing: Option<(String, String, i64)> = conn
         .query_row(
@@ -204,7 +205,7 @@ pub(super) fn replace_note_on_conn(
         return Ok(false);
     }
     let clamped_imp = write.importance.clamp(1, 5);
-    let bounded_content = truncate_chars(clean_content, 260);
+    let bounded_content = truncate_chars_clean_boundary(clean_content, 260);
     let clean_kw = merge_csv_tokens("", &write.keywords);
     conn.execute(
         "INSERT INTO memory_notes (scope, topic_key, content, keywords, importance, created_ts, updated_ts)
