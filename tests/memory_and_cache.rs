@@ -982,6 +982,17 @@ async fn test_v4_memory_distill_engine_watermark_density_model_sorting_and_guard
 
     // 模拟进程重启后重新打开同一个 SQLite 数据库，继续收到第 16..=30 条消息！
     let reopened = Store::open(&cfg.data_dir, cfg.timezone_offset_hours).unwrap();
+    // 预置一条权威 `称呼:强哥` 定义，验证常规自动蒸馏绝不会因复读玩梗覆写已有权威称呼
+    reopened
+        .upsert_memory_note(
+            "group_70001",
+            "称呼:强哥",
+            "群友阿伟(QQ:20001)的稳定外号",
+            "强哥,阿伟",
+            4,
+            now_ts,
+        )
+        .unwrap();
     let svc3 = BridgeService::new(cfg.clone(), reopened.clone())
         .unwrap()
         .with_test_hooks(
@@ -1013,7 +1024,10 @@ async fn test_v4_memory_distill_engine_watermark_density_model_sorting_and_guard
                 { "topic_key": "隐私手机", "content": "电话 13912345678", "keywords": "电话", "importance": 4 },
                 { "topic_key": "称呼违规", "content": "号主昨天加班到两点", "keywords": "加班", "importance": 4 },
                 { "topic_key": "运维杂音", "content": "SystemOne 配合 KV Cache 降低 Token账单", "keywords": "缓存", "importance": 4 },
-                { "topic_key": "周末露营约定", "content": "大家约定周日去千岛湖搭帐篷露营", "keywords": "千岛湖,露营", "importance": 4 }
+                { "topic_key": "AI工具:模型计费", "content": "订阅版额度计算方式", "keywords": "计费", "importance": 3 },
+                { "topic_key": "数码:显示器比价", "content": "群友讨论某款2K显示器价格", "keywords": "显示器", "importance": 3 },
+                { "topic_key": "称呼:强哥", "content": "群友复读玩梗称强哥是神秘路人", "keywords": "强哥,复读", "importance": 3 },
+                { "topic_key": "约定:周末露营", "content": "大家约定周日去千岛湖搭帐篷露营", "keywords": "千岛湖,露营", "importance": 4 }
             ]
         })
         .to_string(),
@@ -1065,10 +1079,21 @@ async fn test_v4_memory_distill_engine_watermark_density_model_sorting_and_guard
     let saved_notes = reopened.list_memory_notes("group_70001").unwrap();
     assert_eq!(
         saved_notes.len(),
-        1,
-        "所有含 PII/号主/运维调试词的笔记均应被硬护栏拦截，仅保留 1 条合法笔记"
+        2,
+        "所有含 PII/号主/运维/非白名单杂项的笔记均应被拦截，且已有称呼定义不被常规蒸馏覆写，仅留原称呼+1条白名单约定: {saved_notes:?}"
     );
-    assert_eq!(saved_notes[0].topic_key, "周末露营约定");
+    let alias_note = saved_notes
+        .iter()
+        .find(|n| n.topic_key == "称呼:强哥")
+        .expect("已有权威称呼笔记必须保留");
+    assert_eq!(
+        alias_note.content, "群友阿伟(QQ:20001)的稳定外号",
+        "常规自动蒸馏不得覆写已有称呼定义"
+    );
+    assert!(
+        saved_notes.iter().any(|n| n.topic_key == "约定:周末露营"),
+        "白名单前缀约定笔记应正常入库"
+    );
 
     // F) 验证 Bug 6（私聊记忆提炼同样执行 bot_qq/peer_bot_qq/PII/号主护栏）+ DashScope 未配 MEMORY_DISTILL_MODEL 时默认 qwen3.7-plus
     let priv_vcp2 = MockVcpState::new("记下啦");

@@ -1,3 +1,4 @@
+use super::memory_guard::PEER_BOT_RESERVED_ALIASES;
 use crate::models::{MediaAttachment, NormalizedMessage, Scene};
 use crate::util::truncate_chars;
 
@@ -71,25 +72,23 @@ pub(super) fn is_memory_meta_chatter(text: &str) -> bool {
 }
 
 /// 拦截非 `称呼:` 前缀的不合规长期笔记（不误伤 72 条混聊阶段胶囊，也不拦截 `黑话:`/`群梗:` 合法外号映射）：
-/// 1) 以同行/自身 AI 为主角的 `AI创作:` / `AI行为:` / `AI生日:` / `AI口癖:` / `AI设置:` 笔记；
+/// 1) 所有以 `AI` 开头的前缀（如 `AI创作:/AI行为:/AI工具:/AI模型:/AI绘图:/AI语音:/AI资讯:/AI观点:`）；
 /// 2) 挂错 `健康:` 前缀的软件/渠道/额度运维异常（无人类身心健康词）；
 /// 3) AI 工具/渠道额度重置、断流切换、API 成本调优类一次性运维笔记；
-/// 4) 非 `黑话:`/`群梗:` 笔记中直接绑定同行或屏蔽 Bot 的 QQ 号。
+/// 4) 非 `黑话:`/`群梗:`/`称呼:` 笔记中直接绑定同行或屏蔽 Bot 的 QQ 号，或以同行 AI 名称作为主角/发言人。
 pub(super) fn is_invalid_non_alias_note(
     topic_key: &str,
     content: &str,
     keywords: &str,
     peer_bot_qq: &std::collections::HashSet<String>,
     blocked_bot_qq: &std::collections::HashSet<String>,
+    peer_bot_names: &[String],
 ) -> bool {
     let key_trim = topic_key.trim();
     let prefix_low = key_trim
         .split_once([':', '：'])
         .map(|(p, _)| p.trim().to_ascii_lowercase());
-    if matches!(
-        prefix_low.as_deref(),
-        Some("ai创作" | "ai行为" | "ai生日" | "ai口癖" | "ai设置")
-    ) {
+    if prefix_low.as_deref().is_some_and(|p| p.starts_with("ai")) {
         return true;
     }
     let combined = format!("{key_trim} {content} {keywords}").to_lowercase();
@@ -115,6 +114,7 @@ pub(super) fn is_invalid_non_alias_note(
         }
     }
     let is_slang_mapping = matches!(prefix_low.as_deref(), Some("黑话" | "群梗"));
+    let is_alias_note = prefix_low.as_deref() == Some("称呼");
     if !is_slang_mapping {
         for qq in peer_bot_qq.iter().chain(blocked_bot_qq.iter()) {
             let q = qq.trim();
@@ -125,8 +125,63 @@ pub(super) fn is_invalid_non_alias_note(
                 return true;
             }
         }
+        if !is_alias_note && is_peer_bot_subject_note(key_trim, content, peer_bot_names) {
+            return true;
+        }
     }
     false
+}
+
+fn is_peer_bot_subject_note(topic_key: &str, content: &str, peer_bot_names: &[String]) -> bool {
+    let key_low = topic_key.to_ascii_lowercase();
+    if contains_peer_bot_alias(&key_low, peer_bot_names) {
+        return true;
+    }
+    let content_trim = content.trim();
+    if content_trim.is_empty() {
+        return false;
+    }
+    let content_low = content_trim.to_ascii_lowercase();
+    let head_low: String = content_low.chars().take(16).collect();
+    if head_low.contains("同行ai") || contains_peer_bot_alias(&head_low, peer_bot_names) {
+        return true;
+    }
+    const PEER_BOT_SPEECH_HINTS: &[&str] = &[
+        "建议", "澄清", "科普", "透露", "解释", "预估", "音色", "语音", "回复", "发言", "称其",
+        "表示",
+    ];
+    contains_peer_bot_alias(&content_low, peer_bot_names)
+        && PEER_BOT_SPEECH_HINTS.iter().any(|h| content_low.contains(h))
+}
+
+fn contains_peer_bot_alias(text_lower: &str, peer_bot_names: &[String]) -> bool {
+    let matches_token = |raw: &str| -> bool {
+        let tok = raw.trim().to_ascii_lowercase();
+        let min_len = if tok.is_ascii() { 3 } else { 2 };
+        if tok.chars().count() < min_len {
+            return false;
+        }
+        if !tok.is_ascii() {
+            return text_lower.contains(&tok);
+        }
+        let bytes = text_lower.as_bytes();
+        let mut start = 0usize;
+        while let Some(rel) = text_lower[start..].find(&tok) {
+            let idx = start + rel;
+            let end = idx + tok.len();
+            let left_ok = idx == 0 || !bytes[idx - 1].is_ascii_alphanumeric();
+            let right_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+            if left_ok && right_ok {
+                return true;
+            }
+            start = idx + 1;
+        }
+        false
+    };
+    PEER_BOT_RESERVED_ALIASES
+        .iter()
+        .any(|alias| matches_token(alias))
+        || peer_bot_names.iter().any(|name| matches_token(name))
 }
 
 fn contains_qq_token(text: &str, qq: &str) -> bool {

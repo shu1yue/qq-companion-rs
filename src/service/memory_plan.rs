@@ -136,6 +136,7 @@ impl BridgeService {
         batch: DistilledMemoryBatch,
         active_uids: &[String],
         strict_owner_uid: Option<&str>,
+        explicit: bool,
         new_last_msg_id: i64,
         consumed_count: usize,
         now_ts: i64,
@@ -229,9 +230,29 @@ impl BridgeService {
                     &n.keywords,
                     &self.cfg.peer_bot_qq,
                     &self.cfg.blocked_bot_qq,
+                    &dyn_peer_names,
                 )
             {
                 warn!(scope = %scope, topic_key = %n.topic_key, "记忆落盘护栏拦截不合规笔记");
+                continue;
+            }
+            if strict_owner_uid.is_none()
+                && !explicit
+                && !is_allowed_auto_group_note_prefix(&clean_topic_key)
+            {
+                warn!(
+                    scope = %scope,
+                    topic_key = %clean_topic_key,
+                    "群聊常规自动蒸馏仅放行黑话/群梗/称呼/约定/行程白名单前缀，已拦截一次性杂项笔记"
+                );
+                continue;
+            }
+            if !explicit && has_existing_alias_note(&clean_topic_key, &existing_notes) {
+                warn!(
+                    scope = %scope,
+                    topic_key = %clean_topic_key,
+                    "常规自动蒸馏跳过覆写已有称呼定义，防止复读玩梗覆盖权威外号"
+                );
                 continue;
             }
             note_writes.push(MemoryNoteWrite {
@@ -326,6 +347,41 @@ pub(super) fn is_allowed_profile_uid(uid: &str, cfg: &BridgeConfig) -> bool {
         && uid != cfg.bot_qq
         && !cfg.peer_bot_qq.contains(uid)
         && !cfg.blocked_bot_qq.contains(uid)
+}
+
+/// 群聊常规自动蒸馏（非显式“记住”托付）的正向笔记前缀白名单：
+/// 只放行长期群级词典与真实共同计划，将一次性新闻/数码/AI工具/游戏攻略/八卦隔离在阶段胶囊层。
+pub(super) fn is_allowed_auto_group_note_prefix(topic_key: &str) -> bool {
+    let Some((prefix, body)) = topic_key.trim().split_once([':', '：']) else {
+        return false;
+    };
+    if body.trim().is_empty() {
+        return false;
+    }
+    matches!(prefix.trim(), "黑话" | "群梗" | "称呼" | "约定" | "行程")
+}
+
+fn extract_alias_note_term(topic_key: &str) -> Option<&str> {
+    let trimmed = topic_key.trim();
+    trimmed
+        .strip_prefix("称呼:")
+        .or_else(|| trimmed.strip_prefix("称呼："))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+/// 检查 `existing_notes` 中是否已存在同外号词的 `称呼:` 定义（兼容全半角冒号与大小写）。
+pub(super) fn has_existing_alias_note(
+    topic_key: &str,
+    existing_notes: &[MemoryNoteRecord],
+) -> bool {
+    let Some(term) = extract_alias_note_term(topic_key) else {
+        return false;
+    };
+    existing_notes.iter().any(|note| {
+        extract_alias_note_term(&note.topic_key)
+            .is_some_and(|existing_term| existing_term.eq_ignore_ascii_case(term))
+    })
 }
 
 /// 跨表反查 `memory_notes` 中 `称呼:<外号>` 的明确归属：

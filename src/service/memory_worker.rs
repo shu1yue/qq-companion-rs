@@ -105,6 +105,7 @@ impl BridgeService {
             batch,
             active_uids,
             strict_owner_uid,
+            cur_explicit,
             max_id,
             consumed,
             now_ts,

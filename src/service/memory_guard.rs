@@ -961,34 +961,39 @@ mod tests {
         use super::super::heuristics::is_invalid_non_alias_note;
         let peers = HashSet::from(["77777".to_string(), "77778".to_string()]);
         let blocked = HashSet::from(["99999".to_string()]);
+        let peer_names = vec!["BotB".to_string(), "Grok".to_string()];
 
         assert!(is_invalid_non_alias_note(
             "AI创作:测试歌词",
             "BotB(QQ:77778)创作的复古风格歌词",
             "歌词,复古",
             &peers,
-            &blocked
+            &blocked,
+            &peer_names
         ));
         assert!(is_invalid_non_alias_note(
             "AI行为:BotB口癖变更",
             "确认已删除默认高频触发词",
             "口癖",
             &peers,
-            &blocked
+            &blocked,
+            &peer_names
         ));
         assert!(is_invalid_non_alias_note(
             "健康:服务重置异常",
             "软件提前重置，API渠道断流",
             "软件,重置",
             &peers,
-            &blocked
+            &blocked,
+            &peer_names
         ));
         assert!(is_invalid_non_alias_note(
             "日常:随口推荐",
             "BotB(QQ:77778)推荐了一家餐厅",
             "餐厅",
             &peers,
-            &blocked
+            &blocked,
+            &peer_names
         ));
         assert!(is_blocked_note_fields(
             "技术:隐式缓存TTL",
@@ -1005,21 +1010,24 @@ mod tests {
             "2026年12月上旬硬拉受伤，休整三天后做有氧",
             "腰伤,复健",
             &peers,
-            &blocked
+            &blocked,
+            &peer_names
         ));
         assert!(!is_invalid_non_alias_note(
             "游戏:副本重置时间",
             "每周四凌晨副本重置，含Antigravity引擎关卡",
             "副本,关卡",
             &peers,
-            &blocked
+            &blocked,
+            &peer_names
         ));
         assert!(!is_invalid_non_alias_note(
             "黑话:BotA",
             "群内同行AI(QQ:77777)的常见昵称",
             "BotA,grok",
             &peers,
-            &blocked
+            &blocked,
+            &peer_names
         ));
         assert_eq!(
             super::super::episode_worker::sanitize_episode_keywords(
@@ -1034,5 +1042,109 @@ mod tests {
         let clipped = crate::store::truncate_profile_summary(raw, 78);
         assert!(clipped.ends_with("；相处印象：爱折腾的夜猫子"), "{clipped}");
         assert!(clipped.contains("偏好牛肉面；相处印象："), "{clipped}");
+    }
+
+    #[test]
+    fn v1115_auto_note_whitelist_alias_lock_and_peer_subject_guards() {
+        use super::super::heuristics::is_invalid_non_alias_note;
+        use super::super::memory_plan::{
+            has_existing_alias_note, is_allowed_auto_group_note_prefix,
+        };
+        use crate::store::MemoryNoteRecord;
+
+        let peers = HashSet::new();
+        let blocked = HashSet::new();
+        let peer_names = vec!["PeerBotX".to_string()];
+
+        for key in [
+            "AI工具:模型计费",
+            "AI模型:高思考耗额",
+            "AI语音:音色异常",
+            "AI绘图:出图对比",
+            "AI资讯:版本更新",
+            "AI观点:审美对比",
+        ] {
+            assert!(
+                is_invalid_non_alias_note(key, "某项测试内容", "测试", &peers, &blocked, &peer_names),
+                "应拦截 AI* 前缀: {key}"
+            );
+        }
+
+        assert!(is_invalid_non_alias_note(
+            "工具:模型计费",
+            "PeerBotX澄清订阅版体验不包含额外额度",
+            "计费,额度",
+            &peers,
+            &blocked,
+            &peer_names
+        ));
+        assert!(is_invalid_non_alias_note(
+            "语音:Grok音色异常",
+            "近期语音出现异常机械音",
+            "音色,语音",
+            &peers,
+            &blocked,
+            &peer_names
+        ));
+        assert!(
+            !is_invalid_non_alias_note(
+                "称呼:强哥",
+                "群友阿伟(QQ:20001)的稳定外号。此前grok曾误将此称呼安在他人头上，经多次纠正确认。",
+                "强哥,阿伟",
+                &peers,
+                &blocked,
+                &peer_names
+            ),
+            "合法称呼笔记中仅提及历史纠错背景时绝不可被非称呼护栏误杀"
+        );
+        assert!(
+            !is_invalid_non_alias_note(
+                "黑话:PeerBotX",
+                "群里对同行AI的常用昵称",
+                "PeerBotX",
+                &peers,
+                &blocked,
+                &peer_names
+            ),
+            "合法黑话/群梗词条放行"
+        );
+
+        for ok in [
+            "黑话:老梗",
+            "群梗:记账本",
+            "称呼:强哥",
+            "称呼：强哥",
+            "约定:周末开黑",
+            "行程:元旦漫展",
+        ] {
+            assert!(is_allowed_auto_group_note_prefix(ok), "应放行白名单前缀: {ok}");
+        }
+        for rejected in [
+            "AI工具:计费",
+            "数码:显示器",
+            "游戏:配装",
+            "八卦:选手传闻",
+            "健康:体重进展",
+            "无冒号杂项",
+            "黑话:",
+        ] {
+            assert!(
+                !is_allowed_auto_group_note_prefix(rejected),
+                "常规自动群聊蒸馏应拦截非白名单前缀: {rejected}"
+            );
+        }
+
+        let existing = vec![MemoryNoteRecord {
+            scope: "group_1".to_string(),
+            topic_key: "称呼:强哥".to_string(),
+            content: "群友阿伟(QQ:20001)的稳定外号".to_string(),
+            keywords: "强哥,阿伟".to_string(),
+            importance: 4,
+            updated_ts: 1,
+        }];
+        assert!(has_existing_alias_note("称呼:强哥", &existing));
+        assert!(has_existing_alias_note("称呼：强哥", &existing));
+        assert!(!has_existing_alias_note("称呼:阿明", &existing));
+        assert!(!has_existing_alias_note("黑话:强哥", &existing));
     }
 }

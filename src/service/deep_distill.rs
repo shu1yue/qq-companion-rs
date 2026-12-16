@@ -219,6 +219,7 @@ impl BridgeService {
                     &n.keywords,
                     &self.cfg.peer_bot_qq,
                     &self.cfg.blocked_bot_qq,
+                    &dyn_peer_names,
                 )
             {
                 rejected_replacements += 1;
@@ -268,6 +269,7 @@ impl BridgeService {
                     &orig_note.keywords,
                     &self.cfg.peer_bot_qq,
                     &self.cfg.blocked_bot_qq,
+                    &dyn_peer_names,
                 );
                 if !orig_invalid {
                     warn!(scope = %scope, topic_key = %orig_note.topic_key, "因替代笔记未通过校验，已跳过删除原正常旧笔记");
