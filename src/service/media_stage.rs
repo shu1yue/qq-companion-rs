@@ -402,7 +402,7 @@ impl BridgeService {
             Ok(pv) => {
                 let value_risk_veto = pv.prob_value_risk >= 0.55;
                 let worth =
-                    !value_risk_veto && pv.prob_sticker < 0.55 && pv.prob_worth_comment >= 0.75;
+                    !value_risk_veto && pv.prob_sticker < 0.55 && pv.prob_worth_comment >= 0.81;
                 let force_search = pv.prob_fact_check >= 0.55;
                 let suspected_hidden_meme = batch.jev_hidden_meme || pv.prob_hidden_meme >= 0.68;
                 info!(

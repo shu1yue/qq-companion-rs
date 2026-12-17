@@ -115,7 +115,11 @@ pub(super) fn is_invalid_non_alias_note(
     }
     let is_slang_mapping = matches!(prefix_low.as_deref(), Some("黑话" | "群梗"));
     let is_alias_note = prefix_low.as_deref() == Some("称呼");
-    if !is_slang_mapping {
+    if is_slang_mapping {
+        if is_disguised_slang_note(key_trim, content, peer_bot_names) {
+            return true;
+        }
+    } else {
         for qq in peer_bot_qq.iter().chain(blocked_bot_qq.iter()) {
             let q = qq.trim();
             if q.len() >= 5
@@ -130,6 +134,36 @@ pub(super) fn is_invalid_non_alias_note(
         }
     }
     false
+}
+
+/// 拦截假借 `黑话:`/`群梗:` 白名单马甲写入的同行 AI 发言清单或商品/服务比价推荐（不误杀真正的戏称/梗义释义）。
+fn is_disguised_slang_note(topic_key: &str, content: &str, peer_bot_names: &[String]) -> bool {
+    let content_low = content.trim().to_ascii_lowercase();
+    if content_low.is_empty() {
+        return false;
+    }
+    const SLANG_CUES: &[&str] = &[
+        "戏称", "调侃", "代称", "指代", "昵称", "外号", "谐音", "黑话", "群梗", "自嘲", "梗", "名场面",
+    ];
+    const PEER_VERBS: &[&str] = &[
+        "列出", "推荐", "建议", "澄清", "科普", "介绍", "整理", "透露", "解释", "预估", "表示",
+    ];
+    const PRICE_CUES: &[&str] = &[
+        "推荐", "年费", "按量付费", "拼单", "元/月", "元/", "流量", "套餐", "专线", "性价比", "备用", "名单", "避雷",
+    ];
+    let has_verb = PEER_VERBS.iter().any(|v| content_low.contains(v));
+    let head_low: String = content_low.chars().take(16).collect();
+    if has_verb && contains_peer_bot_alias(&head_low, peer_bot_names) {
+        return true;
+    }
+    if SLANG_CUES.iter().any(|c| content_low.contains(c)) {
+        return false;
+    }
+    if has_verb && contains_peer_bot_alias(&content_low, peer_bot_names) {
+        return true;
+    }
+    let combined = format!("{} {content_low}", topic_key.to_ascii_lowercase());
+    PRICE_CUES.iter().filter(|s| combined.contains(**s)).count() >= 2
 }
 
 fn is_peer_bot_subject_note(topic_key: &str, content: &str, peer_bot_names: &[String]) -> bool {

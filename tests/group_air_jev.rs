@@ -1257,7 +1257,7 @@ async fn test_v4_group_followup_in_lock_recheck_prevents_over_max_turns() {
 }
 
 /// v4.3.0 去清单化自主价值风控（`polarizing_value_risk`）与动态中立模式回归测试：
-/// 1) 裸新闻截图即便 `worth_group_comment=0.80`，只要正交维 `polarizing_value_risk=0.85` -> 零主脑调用静默放过（`google_jev_photo_value_risk_skip`）；
+/// 1) 裸新闻截图即便 `worth_group_comment=0.85`，只要正交维 `polarizing_value_risk=0.85` -> 零主脑调用静默放过（`google_jev_photo_value_risk_skip`）；
 /// 2) 文本高争议消息即便 `open_hook=0.90` 且未点名 -> 前置一票否决（`jev_value_risk_veto`）；
 /// 3) 轻松游戏吐槽 `open_hook=0.64`、`polarizing_value_risk=0.05` -> 命中文宽后的 0.62 Google 门槛正常回复，且不挂中立紧箍咒；
 /// 4) 被明确 `@小星` 追问高争议价值议题（`polarizing_value_risk=0.86`）-> 动态注入【高争议价值议题 · 客观中立核查模式】！
@@ -1280,7 +1280,7 @@ async fn test_v430_autonomous_value_risk_dimension_and_neutral_mode() {
                         "model": "gemini-decision-1",
                         "answers": {
                             "is_low_effort_sticker": { "probabilities": { "yes": 0.04, "no": 0.96 } },
-                            "worth_group_comment": { "probabilities": { "yes": 0.80, "no": 0.20 } },
+                            "worth_group_comment": { "probabilities": { "yes": 0.85, "no": 0.15 } },
                             "needs_fact_check": { "probabilities": { "yes": 0.70, "no": 0.30 } },
                             "polarizing_value_risk": { "probabilities": { "yes": 0.85, "no": 0.15 } }
                         }
@@ -1372,7 +1372,7 @@ async fn test_v430_autonomous_value_risk_dimension_and_neutral_mode() {
     let addr = spawn_bridge(svc).await;
     let mut ws = connect_test_ws(addr, &cfg.onebot_token, 9772).await;
 
-    // 1) 高争议裸图（worth=0.80 但 polarizing_value_risk=0.85）-> 零主脑调用静默放过
+    // 1) 高争议裸图（worth=0.85 但 polarizing_value_risk=0.85）-> 零主脑调用静默放过
     ws.send_event(json!({
         "post_type": "message", "message_type": "group", "group_id": 70001,
         "message_id": "v430_risk_photo", "user_id": 20001, "time": now_ts,

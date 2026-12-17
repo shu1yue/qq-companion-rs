@@ -1147,4 +1147,62 @@ mod tests {
         assert!(!has_existing_alias_note("称呼:阿明", &existing));
         assert!(!has_existing_alias_note("黑话:强哥", &existing));
     }
+
+    #[test]
+    fn v1116_disguised_slang_and_price_list_guards() {
+        use super::super::heuristics::is_invalid_non_alias_note;
+        let peers = HashSet::new();
+        let blocked = HashSet::new();
+        let peer_names = vec!["PeerBotX".to_string()];
+
+        assert!(is_invalid_non_alias_note(
+            "黑话:某专线套餐",
+            "阿明(20002)推荐的专线服务，年费约1100元（5人拼单人均200+），提供500G流量/月。",
+            "专线,拼单",
+            &peers,
+            &blocked,
+            &peer_names
+        ));
+        assert!(is_invalid_non_alias_note(
+            "黑话:备用按量服务",
+            "阿明推荐的备用服务，支持按量付费（约35元/100G不过期），适合作为应急替补。",
+            "备用,按量付费",
+            &peers,
+            &blocked,
+            &peer_names
+        ));
+        assert!(is_invalid_non_alias_note(
+            "黑话:头部节点名单",
+            "PeerBotX列出的稳跑老牌一线专线包括站点A与站点B；站点C已换壳需避雷。",
+            "专线,名单",
+            &peers,
+            &blocked,
+            &peer_names
+        ));
+
+        assert!(!is_invalid_non_alias_note(
+            "黑话:大善人家庭组",
+            "群友共识某云端家庭组性价比高（约40元/月/人），被戏称为“大善人”。",
+            "大善人,家庭组",
+            &peers,
+            &blocked,
+            &peer_names
+        ));
+        assert!(!is_invalid_non_alias_note(
+            "黑话:双模戏称",
+            "群友对系列模型的戏称：标准版与轻量版各有外号。",
+            "模型,戏称",
+            &peers,
+            &blocked,
+            &peer_names
+        ));
+        assert!(!is_invalid_non_alias_note(
+            "黑话:电表倒转",
+            "指某群友使用服务时通过特定Bug使积分余额不降反增的现象。",
+            "电表倒转,积分",
+            &peers,
+            &blocked,
+            &peer_names
+        ));
+    }
 }

@@ -88,6 +88,24 @@ fn format_video_section(relayed_video_notes: Option<&str>) -> String {
         .unwrap_or_default()
 }
 
+fn format_optional_section(block: Option<&str>) -> String {
+    block
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|m| format!("\n\n{m}"))
+        .unwrap_or_default()
+}
+
+fn format_repeat_ending_hint(tail: Option<String>, in_window: bool) -> String {
+    let where_hint = if in_window { "在热窗里" } else { "" };
+    tail.map(|t| {
+        format!(
+            "\n【句尾防复读提醒】：你刚{where_hint}连续以「{t}」收尾，这句顺其自然换种收口或直接短句落地，别再重复同一句尾。"
+        )
+    })
+    .unwrap_or_default()
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_private_messages(
     private_system_prompt: &str,
@@ -96,6 +114,7 @@ pub(super) fn build_private_messages(
     is_dashscope: bool,
     cache_mode: CacheMode,
     now_str: &str,
+    target_model: &str,
     quoted_message_summary: Option<&str>,
     layer1_memory_block: Option<&str>,
     layer1_episodes_block: Option<&str>,
@@ -104,21 +123,9 @@ pub(super) fn build_private_messages(
     private_history: &[(String, String)],
     route_hint: Option<&SemanticRouteHint>,
 ) -> Vec<ChatMessage> {
-    let layer1a_section = layer1_memory_block
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|m| format!("\n\n{m}"))
-        .unwrap_or_default();
-    let layer1b_section = layer1_episodes_block
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|m| format!("\n\n{m}"))
-        .unwrap_or_default();
-    let dynamic_memory_section = dynamic_memory_block
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|m| format!("\n\n{m}"))
-        .unwrap_or_default();
+    let layer1a_section = format_optional_section(layer1_memory_block);
+    let layer1b_section = format_optional_section(layer1_episodes_block);
+    let dynamic_memory_section = format_optional_section(dynamic_memory_block);
     let video_section = format_video_section(relayed_video_notes);
 
     // Layer 0 (私聊静态人设) + Layer 1a (稳定档案/核心笔记) + Layer 1b (近期阶段胶囊)
@@ -169,7 +176,12 @@ pub(super) fn build_private_messages(
     } else {
         effective_text.to_string()
     };
-    let mut dynamic_header = format!("【当前北京时间】{now_str}");
+    let model_suffix = if target_model.trim().is_empty() {
+        String::new()
+    } else {
+        format!("（当前底层模型：{}）", target_model.trim())
+    };
+    let mut dynamic_header = format!("【当前北京时间】{now_str}{model_suffix}");
     if let Some(q) = quoted_message_summary.map(str::trim).filter(|s| !s.is_empty()) {
         dynamic_header.push_str(&format!("\n【对方本条引用的历史消息】：[{q}]"));
     }
@@ -179,6 +191,15 @@ pub(super) fn build_private_messages(
     if !video_section.is_empty() {
         dynamic_header.push_str(&video_section);
     }
+    let recent_priv_self: Vec<&str> = private_history
+        .iter()
+        .filter(|(r, _)| r == "assistant")
+        .map(|(_, c)| c.as_str())
+        .collect();
+    dynamic_header.push_str(&format_repeat_ending_hint(
+        detect_repeated_reply_ending(&recent_priv_self),
+        false,
+    ));
     if route_hint.map(|h| h.suspected_hidden_meme).unwrap_or(false) {
         dynamic_header.push_str("\n\n【疑似隐含网络梗/谐音/双关提醒】：对方这句话疑似藏着网络热梗、谐音梗、二次元黑话或暗喻双关，切勿按字面意思硬读硬解！拿不准含义时直接调用 web_search 结合语境搜“核心词 什么梗”，实在查不到就坦荡问对方。");
     }
@@ -258,6 +279,7 @@ pub(super) fn build_group_messages(
     bp3_window: Option<(usize, usize)>,
     trigger: TriggerKind,
     now_str: &str,
+    target_model: &str,
     group_context_block: Option<&str>,
     target_speaker_aliases: Option<&str>,
     target_speaker_history: Option<&str>,
@@ -268,21 +290,9 @@ pub(super) fn build_group_messages(
     relayed_video_notes: Option<&str>,
     route_hint: Option<&SemanticRouteHint>,
 ) -> Vec<ChatMessage> {
-    let layer1a_section = layer1_memory_block
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|m| format!("\n\n{m}"))
-        .unwrap_or_default();
-    let layer1b_section = layer1_episodes_block
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|m| format!("\n\n{m}"))
-        .unwrap_or_default();
-    let dynamic_memory_section = dynamic_memory_block
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|m| format!("\n\n{m}"))
-        .unwrap_or_default();
+    let layer1a_section = format_optional_section(layer1_memory_block);
+    let layer1b_section = format_optional_section(layer1_episodes_block);
+    let dynamic_memory_section = format_optional_section(dynamic_memory_block);
     let video_section = format_video_section(relayed_video_notes);
 
     let trigger_hint = build_group_trigger_hint(msg, trigger, route_hint);
@@ -322,8 +332,15 @@ pub(super) fn build_group_messages(
     let sys_static = strip_leading_time_placeholder(group_system_prompt);
     let layer2_header = "\n\n【近期群聊上下文（注意群里常有多拨人同时各聊各的，看清每行的发言人、[回复 ...] 与 [对 @... 说]）】\n";
     let layer2_ctx = format!("{layer2_header}{ctx}");
+    let model_line = if target_model.trim().is_empty() {
+        String::new()
+    } else {
+        format!("\n当前底层模型：{}", target_model.trim())
+    };
+    let repeat_ending_line =
+        format_repeat_ending_hint(detect_repeated_group_self_ending(ctx), true);
     let layer3_dynamic = format!(
-        "{dynamic_memory_section}{video_section}\n\n【本轮现场时间与触发原因】\n当前北京时间：{now_str}\n触发说明：{trigger_hint}\n\n{speaker_section_title}\n发言人：{}(QQ:{}){speaker_identity_note}{quote_line}{speaker_history_block}",
+        "{dynamic_memory_section}{video_section}\n\n【本轮现场时间与触发原因】\n当前北京时间：{now_str}{model_line}\n触发说明：{trigger_hint}{repeat_ending_line}\n\n{speaker_section_title}\n发言人：{}(QQ:{}){speaker_identity_note}{quote_line}{speaker_history_block}",
         msg.sender_name, msg.sender_id
     );
 
@@ -467,9 +484,93 @@ fn build_speaker_identity_note(
     }
 }
 
+/// 从群聊热窗文本中逆序提取自身近期发言，检测是否存在句尾自激重复（不依赖硬编码口癖词表）。
+fn detect_repeated_group_self_ending(ctx: &str) -> Option<String> {
+    let mut entries: Vec<String> = Vec::new();
+    let mut cur_is_self = false;
+    for line in ctx.lines() {
+        if is_context_entry_header(line) {
+            if let Some((_, body)) = line[11..].split_once("(我): ") {
+                entries.push(body.to_string());
+                cur_is_self = true;
+            } else {
+                cur_is_self = false;
+            }
+        } else if cur_is_self {
+            if let Some(last) = entries.last_mut() {
+                last.push('\n');
+                last.push_str(line);
+            }
+        }
+    }
+    let refs: Vec<&str> = entries.iter().map(String::as_str).collect();
+    detect_repeated_reply_ending(&refs)
+}
+
+/// 通用句尾自激刹车检测（Layer 3 动态提示用）：
+/// - 检查最近 3 条有效自身发言，剥离句末标点后：
+///   1) 若最新 1 条的末尾 2 字在近 3 条中出现 >= 2 次（如连滑“哈哈”“是吧”），返回该 2 字尾词；
+///   2) 否则若最新连续 2 条的末尾 1 个中文字符相同（如连用“咯”“呀”“呢”），返回该单字。
+fn detect_repeated_reply_ending(recent_replies: &[&str]) -> Option<String> {
+    let valid: Vec<Vec<char>> = recent_replies
+        .iter()
+        .rev()
+        .filter(|s| !s.contains("[折叠详细回复]"))
+        .filter_map(|s| {
+            let trimmed = s.trim().trim_end_matches(|c: char| {
+                c.is_whitespace()
+                    || matches!(
+                        c,
+                        '!' | '！' | '?' | '？' | '。' | '.' | ',' | '，' | '~' | '～' | '…' | ')'
+                            | '）' | ']' | '】' | '"' | '”' | '\'' | '’'
+                    )
+            });
+            let chars: Vec<char> = trimmed.chars().collect();
+            (chars.len() >= 3).then_some(chars)
+        })
+        .take(3)
+        .collect();
+    if valid.len() < 2 {
+        return None;
+    }
+    let tail2 = |chars: &[char]| -> Option<String> {
+        if chars.len() < 4 {
+            return None;
+        }
+        let pair = &chars[chars.len() - 2..];
+        if pair.iter().all(|c| !c.is_ascii_digit() && c.is_alphanumeric()) {
+            Some(pair.iter().collect())
+        } else {
+            None
+        }
+    };
+    if let Some(latest2) = tail2(&valid[0]) {
+        let count = valid
+            .iter()
+            .filter(|c| tail2(c).as_deref() == Some(latest2.as_str()))
+            .count();
+        if count >= 2 {
+            return Some(latest2);
+        }
+    }
+    let tail1 = |chars: &[char]| -> Option<char> {
+        let ch = *chars.last()?;
+        (!ch.is_ascii() && ch.is_alphabetic()).then_some(ch)
+    };
+    if let (Some(c0), Some(c1)) = (tail1(&valid[0]), tail1(&valid[1])) {
+        if c0 == c1 {
+            return Some(c0.to_string());
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{format_video_section, split_group_context_for_cache};
+    use super::{
+        detect_repeated_group_self_ending, detect_repeated_reply_ending, format_video_section,
+        split_group_context_for_cache,
+    };
 
     #[test]
     fn split_group_context_for_cache_stays_byte_identical_across_sub_strides() {
@@ -531,5 +632,41 @@ mod tests {
 
         let full = format_video_section(Some("【B站视频 BV1xx（M1）· 完整音画速记】\n内容"));
         assert!(full.contains("你已看过/听过下方视频内容"));
+    }
+
+    #[test]
+    fn detect_repeated_group_self_ending_breaks_echo_without_false_positives() {
+        let ctx_echo = "\
+[19:06:00] 群友A(QQ:20001): 看看这挡把
+[19:06:05] 小星(我): 四个挡位一根管子，这挡把是装饰件吧哈哈
+[19:16:00] 群友B(QQ:20002): 看看这张图
+[19:16:10] 小星(我): 这改图也太离谱了是吧哈哈
+[20:05:00] 小星(我): 把长大的自己当一辈子的对手，这文案有点犯规啊
+[20:08:00] 小星(我): 购物车清单都与时俱进上了哈哈";
+        assert_eq!(
+            detect_repeated_group_self_ending(ctx_echo).as_deref(),
+            Some("哈哈")
+        );
+
+        let ctx_recovered = "\
+[19:06:05] 小星(我): 这挡把是装饰件吧哈哈
+[19:16:10] 小星(我): 这改图也太离谱了是吧哈哈
+[20:05:00] 小星(我): 这文案有点犯规啊";
+        assert_eq!(detect_repeated_group_self_ending(ctx_recovered), None);
+
+        let ctx_others_only = "\
+[19:06:00] 群友A(QQ:20001): 笑死我了哈哈
+[19:06:05] 群友B(QQ:20002): 确实离谱哈哈
+[19:07:00] 小星(我): 确实挺离谱的哈哈";
+        assert_eq!(detect_repeated_group_self_ending(ctx_others_only), None);
+
+        assert_eq!(
+            detect_repeated_reply_ending(&["这波算你过关咯！", "那我就先撤咯"]).as_deref(),
+            Some("咯")
+        );
+        assert_eq!(
+            detect_repeated_reply_ending(&["今天晚饭吃拉面", "明天去逛书店"]),
+            None
+        );
     }
 }

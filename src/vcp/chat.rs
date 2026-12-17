@@ -98,16 +98,17 @@ impl VcpClient {
             Scene::Private => build_private_messages(
                 &self.prompts.private_system_prompt(),
                 effective_text, images, route.is_dashscope, self.cfg.cache_mode, &now_str,
-                quoted_message_summary, layer1_memory_block, layer1_episodes_block,
-                dynamic_memory_block, relayed_video_notes, private_history, route_hint,
+                &route.target_model, quoted_message_summary, layer1_memory_block,
+                layer1_episodes_block, dynamic_memory_block, relayed_video_notes,
+                private_history, route_hint,
             ),
             Scene::Group => build_group_messages(
                 &self.prompts.group_system_prompt(), &self.cfg.owner_qq, msg,
                 effective_text, images, route.is_dashscope, self.cfg.cache_mode,
-                cache_layer1a_1h, bp3_window, trigger, &now_str, group_context_block,
-                target_speaker_aliases, target_speaker_history, quoted_message_summary,
-                layer1_memory_block, layer1_episodes_block, dynamic_memory_block,
-                relayed_video_notes, route_hint,
+                cache_layer1a_1h, bp3_window, trigger, &now_str, &route.target_model,
+                group_context_block, target_speaker_aliases, target_speaker_history,
+                quoted_message_summary, layer1_memory_block, layer1_episodes_block,
+                dynamic_memory_block, relayed_video_notes, route_hint,
             ),
         };
 
