@@ -359,7 +359,18 @@ impl BridgeService {
         step_ts: i64,
     ) {
         let base_label = build_media_label(&msg.text, msg_images, has_voice_record);
-        let buf_label = attach_thread_markers(&base_label, quoted_summary, resolved_at_others);
+        let display_targets: Vec<String>;
+        let marker_targets: &[String] = if msg.mention_bot && !resolved_at_others.is_empty() {
+            display_targets = resolved_at_others
+                .iter()
+                .cloned()
+                .chain(std::iter::once(self.cfg.bot_primary_name().to_string()))
+                .collect();
+            &display_targets
+        } else {
+            resolved_at_others
+        };
+        let buf_label = attach_thread_markers(&base_label, quoted_summary, marker_targets);
         if !buf_label.is_empty() {
             let db_id = self
                 .store

@@ -132,6 +132,24 @@ impl<T> DebounceQueue<T> {
         removed
     }
 
+    pub(super) fn remove_if<F>(&self, key: &str, pred: F) -> Option<T>
+    where
+        F: FnOnce(&T) -> bool,
+    {
+        let removed = {
+            let mut guard = lock_unpoisoned(&self.inner);
+            if guard.slots.get(key).is_some_and(|s| pred(&s.payload)) {
+                guard.slots.remove(key).map(|s| s.payload)
+            } else {
+                None
+            }
+        };
+        if removed.is_some() {
+            self.wakeup.notify_waiters();
+        }
+        removed
+    }
+
     pub(super) fn has_session(&self, session_key: &str) -> bool {
         let prefix = format!("{session_key}:");
         let guard = lock_unpoisoned(&self.inner);
@@ -395,6 +413,20 @@ impl BridgeService {
     ) -> Option<PendingJevEntry> {
         let key = debounce_batch_key(msg);
         self.pending_jev.remove(&key)
+    }
+
+    pub(super) fn drain_pending_random_photo_batch_for_sender(
+        &self,
+        msg: &NormalizedMessage,
+    ) -> Option<DispatchedBatch> {
+        let key = debounce_batch_key(msg);
+        self.pending_batches.remove_if(&key, |b| {
+            b.trigger == TriggerKind::GroupRandom
+                && !b.latest_msg.mention_bot
+                && !b.is_reply_to_bot
+                && b.latest_msg.text.trim().is_empty()
+                && b.merged_images.iter().any(|m| !m.is_sticker)
+        })
     }
 
     pub(super) fn enqueue_or_merge_pending_jev(

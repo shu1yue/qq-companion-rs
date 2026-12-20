@@ -401,6 +401,16 @@ impl BridgeService {
         } else {
             cleaned_segments
         };
+        if let Some(gid) = msg.group_id.as_deref() {
+            let joined = segments.join("");
+            if self.buffer.has_recent_duplicate_self_reply(gid, &joined, done_ts, 120) {
+                self.close_followup_and_record_silent(
+                    msg, trigger, &vcp_ok, quota_guard, "duplicate_self_reply_dropped",
+                    elapsed_ms, done_ts, true,
+                );
+                return;
+            }
+        }
         let voice_plan = if self.cfg.enable_tts && (explicit_voice_req || model_wants_voice) {
             Some(VoiceDispatchPlan {
                 speech_text,

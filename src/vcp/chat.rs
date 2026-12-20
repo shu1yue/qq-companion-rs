@@ -3,7 +3,7 @@ use super::protocol::{
     extract_api_usage, AssistantToolCall, ChatCompletionRequest, ChatMessage, ContentPart,
     DashScopeSearchOptions, ImageUrlDetail, MessageContent,
 };
-use super::routing::resolve_chat_route;
+use super::routing::{resolve_chat_route, resolve_max_tool_rounds};
 use super::tools::{
     apply_round_output_budget, collect_allowlist_urls, ToolCallOutput, ToolExecutionContext,
     ToolRegistry,
@@ -138,8 +138,8 @@ impl VcpClient {
             && (effective_text.contains("[媒体#M")
                 || quoted_message_summary.is_some_and(|q| q.contains("[媒体#M")));
 
-        // GroupRandom 严格限制为最多 1 轮工具调用，杜绝未点名冒泡出现 3 轮连环工具账单
-        let max_rounds = if !has_fc_tools { 0 } else if trigger == TriggerKind::GroupRandom { 1 } else { 3 };
+        // GroupRandom 限 1 轮，GroupFollowUp 默认 1 轮（深度思考放行 2 轮），杜绝追聊连环慢账单
+        let max_rounds = resolve_max_tool_rounds(has_fc_tools, trigger, route.ds_think_budget);
 
         let mut allowed_fetch_urls = build_initial_url_allowlist(
             effective_text, quoted_message_summary, group_context_block, private_history,

@@ -149,7 +149,12 @@ pub(super) fn should_enable_dashscope_thinking(
         return false;
     }
     let t = text.trim();
-    if t.chars().count() >= 36 {
+    let min_len = if scene == Scene::Group && trigger == TriggerKind::GroupFollowUp {
+        60
+    } else {
+        36
+    };
+    if t.chars().count() >= min_len {
         return true;
     }
     const DEEP_HINTS: [&str; 17] = [
@@ -157,6 +162,31 @@ pub(super) fn should_enable_dashscope_thinking(
         "优缺点", "原理", "报错", "分析", "帮我", "总结", "选哪", "值不值",
     ];
     DEEP_HINTS.iter().any(|kw| t.contains(kw))
+}
+
+/// 按触发类型与思考预算收敛最大工具轮次：
+/// - `GroupRandom` 限 1 轮；
+/// - `GroupFollowUp` 默认 1 轮（仅显式深度思考预算 2048 放行 2 轮），杜绝追聊出现 3 轮 60s 慢账单；
+/// - `GroupMention` / `PrivateChat` 维持 3 轮。
+pub(super) fn resolve_max_tool_rounds(
+    has_fc_tools: bool,
+    trigger: TriggerKind,
+    ds_think_budget: Option<u32>,
+) -> usize {
+    if !has_fc_tools {
+        return 0;
+    }
+    match trigger {
+        TriggerKind::GroupRandom => 1,
+        TriggerKind::GroupFollowUp => {
+            if ds_think_budget == Some(2048) {
+                2
+            } else {
+                1
+            }
+        }
+        TriggerKind::GroupMention | TriggerKind::PrivateChat => 3,
+    }
 }
 
 pub(super) fn should_force_web_search(
@@ -254,5 +284,34 @@ mod tests {
             false,
             true
         ));
+    }
+
+    #[test]
+    fn followup_thinking_and_tool_round_caps() {
+        let mid_chat = "这局打完感觉对面阵容后期有点顶不住，咱们下一把要不要换个打法试试看";
+        assert!(mid_chat.chars().count() >= 30 && mid_chat.chars().count() < 60);
+        assert!(!should_enable_dashscope_thinking(
+            Scene::Group,
+            TriggerKind::GroupFollowUp,
+            mid_chat
+        ));
+        assert!(should_enable_dashscope_thinking(
+            Scene::Group,
+            TriggerKind::GroupFollowUp,
+            "为什么这把后期打不过"
+        ));
+        let long_chat = "这局打完感觉对面阵容后期实在有点顶不住了，前面二十分钟明明经济领先不少，结果中路一波团没接住直接被反推掉了水晶，这把真离谱啊";
+        assert!(long_chat.chars().count() >= 60);
+        assert!(should_enable_dashscope_thinking(
+            Scene::Group,
+            TriggerKind::GroupFollowUp,
+            long_chat
+        ));
+        assert_eq!(resolve_max_tool_rounds(false, TriggerKind::GroupMention, None), 0);
+        assert_eq!(resolve_max_tool_rounds(true, TriggerKind::GroupRandom, Some(2048)), 1);
+        assert_eq!(resolve_max_tool_rounds(true, TriggerKind::GroupFollowUp, Some(512)), 1);
+        assert_eq!(resolve_max_tool_rounds(true, TriggerKind::GroupFollowUp, Some(2048)), 2);
+        assert_eq!(resolve_max_tool_rounds(true, TriggerKind::GroupMention, Some(512)), 3);
+        assert_eq!(resolve_max_tool_rounds(true, TriggerKind::PrivateChat, None), 3);
     }
 }

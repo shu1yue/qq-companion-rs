@@ -384,6 +384,66 @@ impl GroupContextBuffer {
         }
         lines.join("\n")
     }
+
+    /// 检查近期 `within_secs` 秒内自身是否已在同群发送过完全相同或高度雷同的长回复（防重复点名/瞬时并发触发双发）。
+    pub fn has_recent_duplicate_self_reply(
+        &self,
+        group_id: &str,
+        candidate: &str,
+        now_ts: i64,
+        within_secs: i64,
+    ) -> bool {
+        let cand = normalize_reply_for_dedup(candidate);
+        if cand.len() < 16 {
+            return false;
+        }
+        let guard = lock_unpoisoned(&self.inner);
+        let Some(queue) = guard.get(group_id) else {
+            return false;
+        };
+        for entry in queue.iter().rev() {
+            if !entry.is_bot_self {
+                continue;
+            }
+            if !is_within_past_window(entry.timestamp, now_ts, within_secs) {
+                continue;
+            }
+            let prev = normalize_reply_for_dedup(&entry.content);
+            if prev.len() < 16 {
+                continue;
+            }
+            if prev == cand || char_bigram_jaccard(&cand, &prev) >= 0.85 {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+fn normalize_reply_for_dedup(raw: &str) -> Vec<char> {
+    let stripped = raw
+        .trim()
+        .strip_prefix("[语音]")
+        .unwrap_or(raw)
+        .trim();
+    stripped
+        .chars()
+        .flat_map(|c| c.to_lowercase())
+        .filter(|c| c.is_alphanumeric())
+        .collect()
+}
+
+fn char_bigram_jaccard(a: &[char], b: &[char]) -> f64 {
+    if a.len() < 2 || b.len() < 2 {
+        return 0.0;
+    }
+    let set_a: std::collections::HashSet<(char, char)> = a.windows(2).map(|w| (w[0], w[1])).collect();
+    let set_b: std::collections::HashSet<(char, char)> = b.windows(2).map(|w| (w[0], w[1])).collect();
+    let union = set_a.union(&set_b).count();
+    if union == 0 {
+        return 0.0;
+    }
+    set_a.intersection(&set_b).count() as f64 / union as f64
 }
 
 fn is_within_past_window(entry_ts: i64, ref_ts: i64, within_secs: i64) -> bool {
@@ -499,5 +559,48 @@ mod tests {
 
         buf.push("g1", sample_entry(4, "p_after", "77777", 1003, "老牌强队介绍"));
         assert!(buf.has_peer_bot_reply_since("g1", 1000, &peers, &["h_q".to_string()]));
+    }
+
+    #[test]
+    fn recent_duplicate_self_reply_detects_exact_and_near_verbatim_only() {
+        let buf = GroupContextBuffer::new(10, 20, 8, "小星");
+        let mut bot_reply = sample_entry(
+            1,
+            "b1",
+            "10001",
+            2000,
+            "这个方案整体看下来其实挺稳的，只要把超时重试和幂等锁补齐就行，后面压测跑一下看看延迟",
+        );
+        bot_reply.is_bot_self = true;
+        buf.push("g1", bot_reply);
+
+        assert!(buf.has_recent_duplicate_self_reply(
+            "g1",
+            "这个方案整体看下来其实挺稳的，只要把超时重试和幂等锁补齐就行，后面压测跑一下看看延迟！",
+            2029,
+            120
+        ));
+        assert!(buf.has_recent_duplicate_self_reply(
+            "g1",
+            "这个方案整体看下来其实挺稳的，只要把超时重试和幂等锁补齐就行，后面压测跑一下看延迟",
+            2060,
+            120
+        ));
+        assert!(!buf.has_recent_duplicate_self_reply(
+            "g1",
+            "这个方案整体看下来其实挺稳的，只要把超时重试和幂等锁补齐就行，后面压测跑一下看看延迟",
+            2130,
+            120
+        ));
+        assert!(!buf.has_recent_duplicate_self_reply(
+            "g1",
+            "刚才测完日志看了下缓存命中率已经回到百分之六十七左右了，整体非常丝滑",
+            2030,
+            120
+        ));
+        let mut short_reply = sample_entry(2, "b2", "10001", 2035, "笑死这游戏更新真离谱");
+        short_reply.is_bot_self = true;
+        buf.push("g1", short_reply);
+        assert!(!buf.has_recent_duplicate_self_reply("g1", "笑死这游戏更新真离谱", 2040, 120));
     }
 }

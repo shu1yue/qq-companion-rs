@@ -237,7 +237,16 @@ impl BridgeService {
                         let use_max = rv.prob_flagship_max >= 0.50
                             || (msg.scene == Scene::Private && rv.prob_fact_check >= 0.75);
                         jev_wants_voice = rv.prob_wants_voice >= 0.60;
-                        jev_wants_recent_image = ask_recent_image && rv.prob_recent_image >= 0.55;
+                        let fresh_own_photo = msg.group_id.as_deref().is_some_and(|gid| {
+                            let ref_ts = if msg.timestamp > 0 { msg.timestamp } else { self.now_ts() };
+                            !self
+                                .buffer
+                                .recent_sender_images(gid, &msg.sender_id, ref_ts, 15, true)
+                                .1
+                                .is_empty()
+                        });
+                        let img_threshold = if fresh_own_photo { 0.18 } else { 0.55 };
+                        jev_wants_recent_image = ask_recent_image && rv.prob_recent_image >= img_threshold;
                         info!(
                             msg_id = %msg.platform_message_id,
                             provider = rv.provider,

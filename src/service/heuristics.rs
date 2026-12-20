@@ -91,6 +91,12 @@ pub(super) fn is_invalid_non_alias_note(
     if prefix_low.as_deref().is_some_and(|p| p.starts_with("ai")) {
         return true;
     }
+    if ["暂记为", "释义未知", "具体释义待", "待查证"]
+        .iter()
+        .any(|kw| content.contains(kw))
+    {
+        return true;
+    }
     let combined = format!("{key_trim} {content} {keywords}").to_lowercase();
     const NOTE_ONLY_OPS_HINTS: &[&str] = &["ai studio", "api成本", "api开销"];
     if NOTE_ONLY_OPS_HINTS.iter().any(|kw| combined.contains(kw)) {
@@ -141,6 +147,12 @@ fn is_disguised_slang_note(topic_key: &str, content: &str, peer_bot_names: &[Str
     let content_low = content.trim().to_ascii_lowercase();
     if content_low.is_empty() {
         return false;
+    }
+    let key_low = topic_key.to_ascii_lowercase();
+    if ["待确认", "待核实", "需澄清"].iter().any(|c| content_low.contains(c))
+        || ["额度", "配额", "计费", "免费误区"].iter().any(|k| key_low.contains(k))
+    {
+        return true;
     }
     const SLANG_CUES: &[&str] = &[
         "戏称", "调侃", "代称", "指代", "昵称", "外号", "谐音", "黑话", "群梗", "自嘲", "梗", "名场面",
@@ -588,8 +600,10 @@ pub(super) fn format_peer_bot_transcript_line(
 #[cfg(test)]
 mod tests {
     use super::{
-        contains_pii, extract_leading_text_at_target, is_meta_debug_chatter, wants_explicit_voice,
+        contains_pii, extract_leading_text_at_target, is_invalid_non_alias_note,
+        is_meta_debug_chatter, wants_explicit_voice,
     };
+    use std::collections::HashSet;
 
     #[test]
     fn leading_text_at_detects_plain_peer_mention_only() {
@@ -623,5 +637,51 @@ mod tests {
         assert!(wants_explicit_voice("发条语音听听"));
         assert!(!wants_explicit_voice("别发语音，我还在开会"));
         assert!(!wants_explicit_voice("唱一句听听"));
+    }
+
+    #[test]
+    fn placeholder_and_disguised_quota_slang_notes_rejected() {
+        let empty = HashSet::new();
+        let peers: Vec<String> = Vec::new();
+        assert!(is_invalid_non_alias_note(
+            "黑话:某词",
+            "群友频繁提及的词汇，具体释义待确认，暂记为需澄清的常用语",
+            "某词",
+            &empty,
+            &empty,
+            &peers
+        ));
+        assert!(is_invalid_non_alias_note(
+            "黑话:某工具额度",
+            "某开发工具（戏称“大锤”）的付费额度刷新节奏",
+            "额度",
+            &empty,
+            &empty,
+            &peers
+        ));
+        assert!(is_invalid_non_alias_note(
+            "黑话:某平台免费误区",
+            "群友讨论平台免费额度误区的科普",
+            "免费误区",
+            &empty,
+            &empty,
+            &peers
+        ));
+        assert!(!is_invalid_non_alias_note(
+            "黑话:云盘家庭组",
+            "群友对云盘家庭组订阅拼车的戏称",
+            "家庭组",
+            &empty,
+            &empty,
+            &peers
+        ));
+        assert!(!is_invalid_non_alias_note(
+            "约定:周末吃火锅",
+            "周六晚上大家约好吃火锅，具体地点待确认",
+            "火锅",
+            &empty,
+            &empty,
+            &peers
+        ));
     }
 }

@@ -107,9 +107,7 @@ impl BridgeService {
                             );
                             if !imgs.is_empty() {
                                 target_image_atts = imgs;
-                                if let Some(id) = mid {
-                                    consumed_msg_ids.push(id);
-                                }
+                                consumed_msg_ids.extend(mid);
                             } else {
                                 let (gmid, gimgs) = self.buffer.recent_group_images(
                                     gid,
@@ -118,9 +116,7 @@ impl BridgeService {
                                     false,
                                 );
                                 target_image_atts = gimgs;
-                                if let Some(id) = gmid {
-                                    consumed_msg_ids.push(id);
-                                }
+                                consumed_msg_ids.extend(gmid);
                             }
                         } else {
                             let (mid, imgs) = self.buffer.recent_sender_images(
@@ -132,9 +128,7 @@ impl BridgeService {
                             );
                             if !imgs.is_empty() {
                                 target_image_atts = imgs;
-                                if let Some(id) = mid {
-                                    consumed_msg_ids.push(id);
-                                }
+                                consumed_msg_ids.extend(mid);
                             }
                         }
                     }

@@ -100,6 +100,14 @@ impl BridgeService {
                 step_ts,
             );
         }
+        if let Some(prev) = self.drain_pending_random_photo_batch_for_sender(msg) {
+            let _ = self.store.update_state(
+                &prev.latest_msg.dedup_key,
+                "filtered",
+                Some("withdrawn_by_at_other_user"),
+                step_ts,
+            );
+        }
     }
 
     fn mark_peer_yield_if_text_at_peer(
@@ -436,7 +444,7 @@ impl BridgeService {
             let pre_jev_ms = if debounce_ms == 0 {
                 0
             } else if has_real_photo && msg.text.trim().is_empty() {
-                debounce_ms.clamp(150, 3000)
+                debounce_ms.clamp(150, 5500)
             } else {
                 debounce_ms.clamp(150, 3500)
             };
