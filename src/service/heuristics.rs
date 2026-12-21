@@ -91,10 +91,7 @@ pub(super) fn is_invalid_non_alias_note(
     if prefix_low.as_deref().is_some_and(|p| p.starts_with("ai")) {
         return true;
     }
-    if ["暂记为", "释义未知", "具体释义待", "待查证"]
-        .iter()
-        .any(|kw| content.contains(kw))
-    {
+    if ["暂记为", "释义未知", "具体释义待", "待查证"].iter().any(|kw| content.contains(kw)) {
         return true;
     }
     let combined = format!("{key_trim} {content} {keywords}").to_lowercase();
@@ -161,7 +158,8 @@ fn is_disguised_slang_note(topic_key: &str, content: &str, peer_bot_names: &[Str
         "列出", "推荐", "建议", "澄清", "科普", "介绍", "整理", "透露", "解释", "预估", "表示",
     ];
     const PRICE_CUES: &[&str] = &[
-        "推荐", "年费", "按量付费", "拼单", "元/月", "元/", "流量", "套餐", "专线", "性价比", "备用", "名单", "避雷",
+        "推荐", "年费", "按量付费", "拼单", "元/月", "元/", "美元", "流量", "套餐", "专线",
+        "性价比", "备用", "名单", "避雷", "免费版", "订阅", "退役", "下线", "plus用户",
     ];
     let has_verb = PEER_VERBS.iter().any(|v| content_low.contains(v));
     let head_low: String = content_low.chars().take(16).collect();
@@ -174,7 +172,7 @@ fn is_disguised_slang_note(topic_key: &str, content: &str, peer_bot_names: &[Str
     if has_verb && contains_peer_bot_alias(&content_low, peer_bot_names) {
         return true;
     }
-    let combined = format!("{} {content_low}", topic_key.to_ascii_lowercase());
+    let combined = format!("{key_low} {content_low}");
     PRICE_CUES.iter().filter(|s| combined.contains(**s)).count() >= 2
 }
 
@@ -200,7 +198,7 @@ fn is_peer_bot_subject_note(topic_key: &str, content: &str, peer_bot_names: &[St
         && PEER_BOT_SPEECH_HINTS.iter().any(|h| content_low.contains(h))
 }
 
-fn contains_peer_bot_alias(text_lower: &str, peer_bot_names: &[String]) -> bool {
+pub(super) fn contains_peer_bot_alias(text_lower: &str, peer_bot_names: &[String]) -> bool {
     let matches_token = |raw: &str| -> bool {
         let tok = raw.trim().to_ascii_lowercase();
         let min_len = if tok.is_ascii() { 3 } else { 2 };
@@ -663,6 +661,22 @@ mod tests {
             "黑话:某平台免费误区",
             "群友讨论平台免费额度误区的科普",
             "免费误区",
+            &empty,
+            &empty,
+            &peers
+        ));
+        assert!(is_invalid_non_alias_note(
+            "黑话:某云模型档位",
+            "群友确认某平台免费版及8美元档位默认切换新模型，旧款将于年底退役；Plus用户可用高配版。",
+            "模型档位",
+            &empty,
+            &empty,
+            &peers
+        ));
+        assert!(!is_invalid_non_alias_note(
+            "黑话:元素周期表梗",
+            "群友调侃模型迭代更替，戏称为化学元素周期表式的换代",
+            "元素周期表",
             &empty,
             &empty,
             &peers

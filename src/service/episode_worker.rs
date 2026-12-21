@@ -28,9 +28,9 @@ const MAX_EPISODE_PERSON_KEYWORDS: usize = 2;
 const MIN_SUBSTANTIVE_MSGS_FOR_EPISODE_FOLD: usize = 4;
 const MIN_SUBSTANTIVE_MSGS_NO_BOT_GROUP_FOLD: usize = 8;
 const EPISODE_FOLD_GROUP_BATCH: usize = 72;
-const EPISODE_FOLD_GROUP_BATCH_MAX: usize = 120;
+const EPISODE_FOLD_GROUP_BATCH_MAX: usize = 180;
 const EPISODE_FOLD_MIN_GROUP_TAIL: usize = 20;
-const EPISODE_FOLD_MIN_GROUP_SPAN_SECS: i64 = 60;
+const EPISODE_FOLD_MIN_GROUP_SPAN_SECS: i64 = 600;
 const EPISODE_FOLD_PRIVATE_BATCH: usize = 24;
 const EPISODE_FOLD_MAX_CATCHUP_ITERS: usize = 4;
 
@@ -215,7 +215,13 @@ impl BridgeService {
                 .group_window_max
                 .saturating_sub(self.cfg.group_window_min)
                 .saturating_add(1);
-            let batch_cap = stride.clamp(EPISODE_FOLD_GROUP_BATCH, EPISODE_FOLD_GROUP_BATCH_MAX);
+            let batch_cap = if stride >= 20 {
+                stride
+                    .saturating_mul(2)
+                    .clamp(EPISODE_FOLD_GROUP_BATCH, EPISODE_FOLD_GROUP_BATCH_MAX)
+            } else {
+                stride.clamp(EPISODE_FOLD_GROUP_BATCH, EPISODE_FOLD_GROUP_BATCH_MAX)
+            };
             let rows = self
                 .store
                 .list_group_messages_in_range(gid, after_id, up_to_id, batch_cap)
@@ -229,11 +235,15 @@ impl BridgeService {
             }
             let s_ts = rows.first().map(|r| r.timestamp).unwrap_or(now_ts);
             let e_ts = rows.last().map(|r| r.timestamp).unwrap_or(now_ts);
-            // 防止高频刷屏 1 分钟内切出 0 分钟碎片胶囊（如 EP [23:42~23:42]）：无严重积压时延后至下一批合并
-            if stride >= 20
-                && e_ts.saturating_sub(s_ts) < EPISODE_FOLD_MIN_GROUP_SPAN_SECS
-                && up_to_id.saturating_sub(after_id) <= batch_cap as i64
-            {
+            // 高峰刷屏防碎片：不足 10 分钟且未满合并上限、且群聊仍在活跃进行中时延后一波合并折叠，防 Layer 1b 高频刷脏
+            if should_defer_rapid_group_fold(
+                stride,
+                rows.len(),
+                batch_cap,
+                e_ts.saturating_sub(s_ts),
+                now_ts.saturating_sub(e_ts),
+                up_to_id.saturating_sub(after_id),
+            ) {
                 return None;
             }
             let m_id = rows.last().map(|r| r.id).unwrap_or(up_to_id);
@@ -533,10 +543,36 @@ pub(super) fn cap_episode_person_keywords(
     topics.join(",")
 }
 
+/// 高峰刷屏期防碎片胶囊：仅当 `stride >= 20`、本批时间跨度不足 10 分钟、距末条仍不足 10 分钟（群仍在活跃），
+/// 且尚未凑满两批合并上限时才暂缓折叠；一旦达到 10 分钟跨度、静默 10 分钟或凑满上限立刻放行。
+fn should_defer_rapid_group_fold(
+    stride: usize,
+    rows_len: usize,
+    batch_cap: usize,
+    span_secs: i64,
+    idle_secs: i64,
+    pending_ids: i64,
+) -> bool {
+    stride >= 20
+        && span_secs < EPISODE_FOLD_MIN_GROUP_SPAN_SECS
+        && idle_secs < EPISODE_FOLD_MIN_GROUP_SPAN_SECS
+        && rows_len < batch_cap
+        && pending_ids <= batch_cap as i64
+}
+
 #[cfg(test)]
 mod tests {
-    use super::cap_episode_person_keywords;
+    use super::{cap_episode_person_keywords, should_defer_rapid_group_fold};
     use std::collections::HashSet;
+
+    #[test]
+    fn rapid_group_fold_defers_short_burst_and_releases_on_span_idle_or_cap() {
+        assert!(should_defer_rapid_group_fold(91, 91, 180, 420, 5, 91));
+        assert!(!should_defer_rapid_group_fold(91, 91, 180, 720, 5, 91));
+        assert!(!should_defer_rapid_group_fold(91, 91, 180, 420, 620, 91));
+        assert!(!should_defer_rapid_group_fold(91, 180, 180, 480, 5, 182));
+        assert!(!should_defer_rapid_group_fold(10, 10, 72, 10, 0, 10));
+    }
 
     #[test]
     fn cap_episode_person_keywords_prioritizes_topics_and_caps_names() {

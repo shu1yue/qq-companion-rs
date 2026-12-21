@@ -1,5 +1,6 @@
 use super::heuristics::{
-    contains_banned_owner_label, contains_pii, is_invalid_non_alias_note, is_memory_meta_chatter,
+    contains_banned_owner_label, contains_peer_bot_alias, contains_pii, is_invalid_non_alias_note,
+    is_memory_meta_chatter,
 };
 use super::memory_guard::{
     is_blocked_note_fields, is_blocked_profile_fields, is_invalid_alias_note,
@@ -255,11 +256,18 @@ impl BridgeService {
                 );
                 continue;
             }
+            let importance = cap_auto_group_note_importance(
+                strict_owner_uid.is_none() && !explicit,
+                &clean_topic_key,
+                &n.content,
+                &dyn_peer_names,
+                n.importance,
+            );
             note_writes.push(MemoryNoteWrite {
                 topic_key: clean_topic_key,
                 content: n.content,
                 keywords: n.keywords,
-                importance: n.importance,
+                importance,
             });
         }
 
@@ -510,4 +518,73 @@ pub(super) fn collect_other_profile_normalized_clauses(
         }
     }
     clauses
+}
+
+/// 群聊常规自动蒸馏中，聚焦同行 AI 的短期玩梗/黑话硬封顶 `importance <= 3`，避免挤占永久 `Layer 1a` 预算。
+fn cap_auto_group_note_importance(
+    is_auto_group: bool,
+    topic_key: &str,
+    content: &str,
+    peer_bot_names: &[String],
+    importance: i64,
+) -> i64 {
+    if !is_auto_group || importance <= 3 {
+        return importance;
+    }
+    let combined_low = format!("{topic_key} {content}").to_ascii_lowercase();
+    if contains_peer_bot_alias(&combined_low, peer_bot_names) {
+        3
+    } else {
+        importance
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::cap_auto_group_note_importance;
+
+    #[test]
+    fn auto_group_peer_bot_notes_capped_at_importance_3() {
+        let peers = vec!["BotB".to_string(), "grok".to_string()];
+        assert_eq!(
+            cap_auto_group_note_importance(
+                true,
+                "群梗:无敌BotB",
+                "群友将BotB拟人化为动漫角色展开玩梗",
+                &peers,
+                4
+            ),
+            3
+        );
+        assert_eq!(
+            cap_auto_group_note_importance(
+                true,
+                "黑话:旧昵称梗",
+                "群友曾为Grok设定的旧昵称",
+                &peers,
+                5
+            ),
+            3
+        );
+        assert_eq!(
+            cap_auto_group_note_importance(
+                true,
+                "黑话:战舰十周年",
+                "群友调侃阿甲游玩战舰世界十周年",
+                &peers,
+                4
+            ),
+            4
+        );
+        assert_eq!(
+            cap_auto_group_note_importance(
+                false,
+                "群梗:无敌BotB",
+                "群友将BotB拟人化为动漫角色",
+                &peers,
+                4
+            ),
+            4
+        );
+    }
 }

@@ -56,6 +56,13 @@ impl BridgeService {
             return RecalledMemorySplit::default();
         }
         let scope = msg.session_key();
+        if let Some(gid) = msg.group_id.as_deref() {
+            let ctx_state = self.store.get_context_state(&scope).unwrap_or_default();
+            let target_upper = ctx_state.window_start_id.saturating_sub(1);
+            if target_upper > ctx_state.episode_cursor_id {
+                self.spawn_overflow_episode_fold(scope.clone(), Some(gid.to_string()), target_upper);
+            }
+        }
         let (layer1_stable, layer1_episodes, oldest_active_id, core_note_keys) =
             self.get_or_refresh_layer1_memory(&scope, msg.group_id.as_deref(), reserve_ts);
         let mut query_blob = match msg.group_id.as_deref() {

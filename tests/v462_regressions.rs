@@ -2626,6 +2626,7 @@ async fn test_v4103_window_trim_keeps_layer1a_and_single_episode_batch() {
     cfg.group_burst_cooldown_seconds = 0;
     cfg.group_daily_limit = 50;
     cfg.model_call_daily_limit = 50;
+    cfg.message_ttl_seconds = 3600;
 
     let store = Store::open(&cfg.data_dir, cfg.timezone_offset_hours).unwrap();
     let t0 = 1_795_800_000i64;
@@ -2667,7 +2668,7 @@ async fn test_v4103_window_trim_keeps_layer1a_and_single_episode_batch() {
         r#"{"episode":{"summary":"群友连续聊了选车与机箱风道，一口气折叠完整 56 条","keywords":"选车,机箱,风道"}}"#,
     );
     for i in 1..=84 {
-        fake_now.fetch_add(2, Ordering::SeqCst);
+        fake_now.fetch_add(12, Ordering::SeqCst);
         ws.send_event(json!({
             "post_type": "message", "message_type": "group", "group_id": 70001,
             "message_id": format!("v4103_m_{i}"), "user_id": 20002, "time": fake_now.load(Ordering::SeqCst),
