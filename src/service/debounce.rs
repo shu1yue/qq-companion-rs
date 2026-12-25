@@ -429,6 +429,16 @@ impl BridgeService {
         })
     }
 
+    pub(super) fn drain_pending_random_photo_jev_for_sender(
+        &self,
+        msg: &NormalizedMessage,
+    ) -> Option<PendingJevEntry> {
+        let key = debounce_batch_key(msg);
+        self.pending_jev.remove_if(&key, |e| {
+            e.latest_msg.text.trim().is_empty() && e.merged_images.iter().any(|m| !m.is_sticker)
+        })
+    }
+
     pub(super) fn enqueue_or_merge_pending_jev(
         &self,
         entry: PendingJevEntry,

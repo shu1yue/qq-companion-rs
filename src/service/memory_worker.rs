@@ -465,3 +465,142 @@ fn resolve_private_owner_name(
     }
     "朋友".to_string()
 }
+
+/// 拦截常规增量蒸馏遗漏旧档案、直接用单批聊天片段清空覆写长期人设的失忆写入（要求旧档案正文 >=60 字且留存率 <20%）。
+pub(super) fn is_destructive_profile_wipe(old_summary: &str, new_summary: &str) -> bool {
+    let old_norm = super::memory_guard::normalize_summary_for_similarity(
+        super::memory_guard::strip_impression_tail(old_summary),
+    );
+    let new_norm = super::memory_guard::normalize_summary_for_similarity(
+        super::memory_guard::strip_impression_tail(new_summary),
+    );
+    if old_norm.chars().count() < 60 || new_norm.is_empty() {
+        return false;
+    }
+    let old_bg = super::memory_plan::char_bigrams(&old_norm);
+    let new_bg = super::memory_plan::char_bigrams(&new_norm);
+    if old_bg.is_empty() {
+        return false;
+    }
+    (old_bg.intersection(&new_bg).count() as f64 / old_bg.len() as f64) < 0.20
+}
+
+fn slang_note_stem(topic_key: &str) -> Option<&str> {
+    let (prefix, rest) = topic_key.trim().split_once([':', '：'])?;
+    matches!(prefix.trim(), "黑话" | "群梗")
+        .then_some(rest.trim())
+        .filter(|s| !s.is_empty())
+}
+
+/// 拦截同作用域内跨前缀同义裂变的 `黑话:`/`群梗:` 重复笔记（如 24 小时内连建 `群梗:BotB唱歌` 与 `黑话:BotB朗诵`）。
+pub(super) fn is_near_duplicate_slang_note(
+    topic_key: &str,
+    content: &str,
+    keywords: &str,
+    existing_notes: &[crate::store::MemoryNoteRecord],
+    accepted_notes: &[crate::store::MemoryNoteWrite],
+    now_ts: i64,
+) -> bool {
+    let Some(new_stem) = slang_note_stem(topic_key) else {
+        return false;
+    };
+    let new_norm = super::memory_guard::normalize_summary_for_similarity(content);
+    let new_bg = super::memory_plan::char_bigrams(&new_norm);
+    let new_kws: std::collections::HashSet<String> = super::memory_guard::split_alias_tokens(keywords)
+        .map(|t| t.trim().to_ascii_lowercase())
+        .filter(|t| t.chars().count() >= 2)
+        .collect();
+    let new_head2: String = new_stem.chars().take(2).collect();
+    let matches_other = |other_key: &str, other_content: &str, other_kws: &str, recent_24h: bool| {
+        if other_key.eq_ignore_ascii_case(topic_key) {
+            return false;
+        }
+        let Some(other_stem) = slang_note_stem(other_key) else {
+            return false;
+        };
+        let other_norm = super::memory_guard::normalize_summary_for_similarity(other_content);
+        if new_norm.chars().count() >= 16 && other_norm.chars().count() >= 16 {
+            let other_bg = super::memory_plan::char_bigrams(&other_norm);
+            let union = new_bg.union(&other_bg).count();
+            if union > 0 && (new_bg.intersection(&other_bg).count() as f64 / union as f64) >= 0.50 {
+                return true;
+            }
+        }
+        if !recent_24h || new_head2.chars().count() < 2 {
+            return false;
+        }
+        let other_head2: String = other_stem.chars().take(2).collect();
+        if !new_head2.eq_ignore_ascii_case(&other_head2) {
+            return false;
+        }
+        let shared_kws = super::memory_guard::split_alias_tokens(other_kws)
+            .map(|t| t.trim().to_ascii_lowercase())
+            .filter(|t| new_kws.contains(t))
+            .count();
+        shared_kws >= 2
+    };
+    existing_notes.iter().any(|e| {
+        matches_other(
+            &e.topic_key,
+            &e.content,
+            &e.keywords,
+            now_ts.saturating_sub(e.updated_ts) <= 86400,
+        )
+    }) || accepted_notes
+        .iter()
+        .any(|a| matches_other(&a.topic_key, &a.content, &a.keywords, true))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{is_destructive_profile_wipe, is_near_duplicate_slang_note};
+    use crate::store::MemoryNoteRecord;
+
+    #[test]
+    fn destructive_profile_wipe_blocks_amnesia_overwrite_but_allows_merges() {
+        let old_profile = "群主，备战公考目标回老家；近期因硬拉受伤休整，仅做有氧；重度使用AI辅助工作；消费观大方，常请客送礼；沉迷手游及拼装模型；排位胜率低；生日1月29日；相处印象：爱折腾数码的群主";
+        let wiped = "海战游戏欧服顶尖玩家，多艘主力舰排名前二十；坚持单野作战且胜率极高，厌恶潜艇航母；相处印象：游戏实力极强的高手";
+        assert!(is_destructive_profile_wipe(old_profile, wiped));
+
+        let merged = "群主，备战公考目标回老家；近期因硬拉受伤休整，仅做有氧；消费观大方常请客；生日1月29日；海战游戏欧服顶尖玩家；相处印象：爱折腾数码的群主";
+        assert!(!is_destructive_profile_wipe(old_profile, merged));
+
+        assert!(!is_destructive_profile_wipe("爱打游戏，相处印象：活跃群友", wiped));
+    }
+
+    #[test]
+    fn near_duplicate_slang_note_blocks_cross_prefix_clones_within_24h() {
+        let existing = vec![MemoryNoteRecord {
+            scope: "group_1".to_string(),
+            topic_key: "群梗:BotB唱歌".to_string(),
+            content: "群友共识BotB语音合成效果极差，仅适合朗诵，严禁点歌".to_string(),
+            keywords: "BotB,唱歌,语音,朗诵".to_string(),
+            importance: 3,
+            updated_ts: 1_800_000_000,
+        }];
+        assert!(is_near_duplicate_slang_note(
+            "黑话:BotB朗诵",
+            "群友共识BotB语音功能仅为TTS念白，不具备歌唱能力，被戏称为诗朗诵",
+            "BotB,朗诵,TTS,精神攻击",
+            &existing,
+            &[],
+            1_800_018_000
+        ));
+        assert!(!is_near_duplicate_slang_note(
+            "群梗:BotB唱歌",
+            "群友共识BotB语音合成效果极差，仅适合朗诵",
+            "BotB,唱歌,朗诵",
+            &existing,
+            &[],
+            1_800_018_000
+        ));
+        assert!(!is_near_duplicate_slang_note(
+            "黑话:猫粮梗",
+            "群友为BotB起的新外号，源自索要罐头猫粮",
+            "猫粮梗,BotB,罐头",
+            &existing,
+            &[],
+            1_800_018_000
+        ));
+    }
+}

@@ -132,7 +132,15 @@ pub(super) fn is_invalid_alias_note(
         && !["群友", "外号", "昵称", "qq", "本人", "代指", "指代"]
             .iter()
             .any(|k| lower_content.contains(k));
-    non_person_topic
+    if non_person_topic {
+        return true;
+    }
+    let bio_trivia_disguise = (["生日", "年龄", "转会", "战绩"].iter().any(|k| term.contains(k))
+        || ["真实生日", "改大年龄", "选手"].iter().any(|k| content.contains(k)))
+        && !["外号", "昵称", "称呼", "代指", "戏称"]
+            .iter()
+            .any(|k| lower_content.contains(k));
+    bio_trivia_disguise
 }
 
 fn contains_explicit_qq_digits(text: &str) -> bool {
@@ -1202,6 +1210,26 @@ mod tests {
             "电表倒转,积分",
             &peers,
             &blocked,
+            &peer_names
+        ));
+    }
+
+    #[test]
+    fn v1119_alias_note_rejects_bio_trivia_disguise() {
+        let peer_names = vec!["BotB".to_string()];
+        assert!(is_invalid_alias_note(
+            "称呼:选手生日",
+            "群友确认某电竞选手真实生日为2005年6月18日，曾为参赛改大年龄。",
+            &peer_names
+        ));
+        assert!(!is_invalid_alias_note(
+            "称呼:老李",
+            "群友对阿甲(QQ:200001)的常用称呼与外号。",
+            &peer_names
+        ));
+        assert!(!is_invalid_alias_note(
+            "称呼:笛子",
+            "群友对某汽车品牌的戏称，源自拼音首字母谐音。",
             &peer_names
         ));
     }

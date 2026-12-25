@@ -9,6 +9,7 @@ use super::memory_guard::{
     scrub_cross_user_alias_claims_in_summary, split_alias_tokens, strip_impression_tail,
     NoteAliasGuard,
 };
+use super::memory_worker::{is_destructive_profile_wipe, is_near_duplicate_slang_note};
 use super::BridgeService;
 use crate::config::BridgeConfig;
 use crate::store::{
@@ -170,11 +171,9 @@ impl BridgeService {
                 warn!(scope = %scope, user_id = %uid, "记忆落盘护栏拦截跨用户模板串写档案");
                 continue;
             }
-            let old_aliases = existing_profiles
-                .iter()
-                .find(|ep| ep.user_id == uid)
-                .map(|ep| ep.aliases.as_str())
-                .unwrap_or("");
+            let old_profile = existing_profiles.iter().find(|ep| ep.user_id == uid);
+            let old_aliases = old_profile.map(|ep| ep.aliases.as_str()).unwrap_or("");
+            let old_summary = old_profile.map(|ep| ep.summary.as_str()).unwrap_or("");
             let note_guard = collect_note_alias_guard(
                 uid,
                 &p.display_name,
@@ -200,6 +199,16 @@ impl BridgeService {
                 &dyn_peer_names,
                 &note_guard.claimed_by_others,
             );
+            if !explicit && is_destructive_profile_wipe(old_summary, &clean_summary) {
+                warn!(
+                    scope = %scope,
+                    user_id = %uid,
+                    old_chars = old_summary.chars().count(),
+                    new_chars = clean_summary.chars().count(),
+                    "常规增量蒸馏疑似遗漏既有长期档案直接覆写清空，已拦截防失忆"
+                );
+                continue;
+            }
             record_accepted_profile_in_place(
                 &mut existing_profiles,
                 scope,
@@ -219,57 +228,15 @@ impl BridgeService {
             });
         }
 
-        let mut note_writes: Vec<MemoryNoteWrite> = Vec::new();
-        for n in batch.notes {
-            let clean_topic_key = normalize_distilled_note_topic_key(&n.topic_key, &n.content);
-            if clean_topic_key.is_empty()
-                || is_blocked_note_fields(&clean_topic_key, &n.content, &n.keywords)
-                || is_invalid_alias_note(&clean_topic_key, &n.content, &dyn_peer_names)
-                || is_invalid_non_alias_note(
-                    &clean_topic_key,
-                    &n.content,
-                    &n.keywords,
-                    &self.cfg.peer_bot_qq,
-                    &self.cfg.blocked_bot_qq,
-                    &dyn_peer_names,
-                )
-            {
-                warn!(scope = %scope, topic_key = %n.topic_key, "记忆落盘护栏拦截不合规笔记");
-                continue;
-            }
-            if strict_owner_uid.is_none()
-                && !explicit
-                && !is_allowed_auto_group_note_prefix(&clean_topic_key)
-            {
-                warn!(
-                    scope = %scope,
-                    topic_key = %clean_topic_key,
-                    "群聊常规自动蒸馏仅放行黑话/群梗/称呼/约定/行程白名单前缀，已拦截一次性杂项笔记"
-                );
-                continue;
-            }
-            if !explicit && has_existing_alias_note(&clean_topic_key, &existing_notes) {
-                warn!(
-                    scope = %scope,
-                    topic_key = %clean_topic_key,
-                    "常规自动蒸馏跳过覆写已有称呼定义，防止复读玩梗覆盖权威外号"
-                );
-                continue;
-            }
-            let importance = cap_auto_group_note_importance(
-                strict_owner_uid.is_none() && !explicit,
-                &clean_topic_key,
-                &n.content,
-                &dyn_peer_names,
-                n.importance,
-            );
-            note_writes.push(MemoryNoteWrite {
-                topic_key: clean_topic_key,
-                content: n.content,
-                keywords: n.keywords,
-                importance,
-            });
-        }
+        let note_writes = self.plan_distilled_notes(
+            scope,
+            batch.notes,
+            strict_owner_uid,
+            explicit,
+            &existing_notes,
+            &dyn_peer_names,
+            now_ts,
+        );
 
         let relation_writes = self.plan_distilled_relations(
             scope,
@@ -288,6 +255,89 @@ impl BridgeService {
             consumed_count,
             now_ts,
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn plan_distilled_notes(
+        &self,
+        scope: &str,
+        notes: Vec<crate::vcp::DistilledNote>,
+        strict_owner_uid: Option<&str>,
+        explicit: bool,
+        existing_notes: &[MemoryNoteRecord],
+        dyn_peer_names: &[String],
+        now_ts: i64,
+    ) -> Vec<MemoryNoteWrite> {
+        let mut note_writes: Vec<MemoryNoteWrite> = Vec::new();
+        for n in notes {
+            let clean_topic_key = normalize_distilled_note_topic_key(&n.topic_key, &n.content);
+            if clean_topic_key.is_empty()
+                || is_blocked_note_fields(&clean_topic_key, &n.content, &n.keywords)
+                || is_invalid_alias_note(&clean_topic_key, &n.content, dyn_peer_names)
+                || is_invalid_non_alias_note(
+                    &clean_topic_key,
+                    &n.content,
+                    &n.keywords,
+                    &self.cfg.peer_bot_qq,
+                    &self.cfg.blocked_bot_qq,
+                    dyn_peer_names,
+                )
+            {
+                warn!(scope = %scope, topic_key = %n.topic_key, "记忆落盘护栏拦截不合规笔记");
+                continue;
+            }
+            if strict_owner_uid.is_none()
+                && !explicit
+                && !is_allowed_auto_group_note_prefix(&clean_topic_key)
+            {
+                warn!(
+                    scope = %scope,
+                    topic_key = %clean_topic_key,
+                    "群聊常规自动蒸馏仅放行黑话/群梗/称呼/约定/行程白名单前缀，已拦截一次性杂项笔记"
+                );
+                continue;
+            }
+            if !explicit && has_existing_alias_note(&clean_topic_key, existing_notes) {
+                warn!(
+                    scope = %scope,
+                    topic_key = %clean_topic_key,
+                    "常规自动蒸馏跳过覆写已有称呼定义，防止复读玩梗覆盖权威外号"
+                );
+                continue;
+            }
+            if strict_owner_uid.is_none()
+                && !explicit
+                && is_near_duplicate_slang_note(
+                    &clean_topic_key,
+                    &n.content,
+                    &n.keywords,
+                    existing_notes,
+                    &note_writes,
+                    now_ts,
+                )
+            {
+                warn!(
+                    scope = %scope,
+                    topic_key = %clean_topic_key,
+                    "常规自动蒸馏拦截跨前缀同义重复黑话/群梗笔记"
+                );
+                continue;
+            }
+            let importance = cap_auto_group_note_importance(
+                strict_owner_uid.is_none() && !explicit,
+                &clean_topic_key,
+                &n.content,
+                dyn_peer_names,
+                n.importance,
+            );
+            note_writes.push(MemoryNoteWrite {
+                topic_key: clean_topic_key,
+                content: n.content,
+                keywords: n.keywords,
+                importance,
+            });
+        }
+        note_writes
     }
 
     fn plan_distilled_relations(
@@ -493,7 +543,7 @@ pub(super) fn is_cross_user_summary_bleed(
             .any(|(uid, sum)| matches_other(uid, sum))
 }
 
-fn char_bigrams(norm: &str) -> HashSet<(char, char)> {
+pub(super) fn char_bigrams(norm: &str) -> HashSet<(char, char)> {
     let chars: Vec<char> = norm.chars().collect();
     chars.windows(2).map(|w| (w[0], w[1])).collect()
 }

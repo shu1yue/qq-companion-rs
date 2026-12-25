@@ -76,6 +76,7 @@ impl BridgeService {
                     return true;
                 }
             }
+            self.maybe_withdraw_photo_for_plain_peer_call(msg, step_ts);
         }
 
         if !msg.mention_bot && !is_reply_to_bot && msg.name_matched && is_meta_debug_chatter(&msg.text)

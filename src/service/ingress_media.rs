@@ -426,4 +426,56 @@ impl BridgeService {
             }
         }
     }
+
+    /// 群友先发纯图、紧接着发不带 `@` 的纯文本呼唤同行 Bot 时：
+    /// 仅当同发信人 20 秒内发过未消费真图或有待发纯图槽位时，撤回待发纯图并标记 `sender_at_other` 刹停在途晒图回复，
+    /// 不影响普通聊天里吃瓜吐槽同行 Bot 的正常走读空气流程。
+    pub(super) fn maybe_withdraw_photo_for_plain_peer_call(
+        &self,
+        msg: &NormalizedMessage,
+        step_ts: i64,
+    ) {
+        let Some(gid) = msg.group_id.as_deref() else {
+            return;
+        };
+        if msg.text.trim().is_empty() || msg.media.iter().any(|m| !m.is_sticker) {
+            return;
+        }
+        let dyn_peer_names = self.resolve_dyn_peer_names(&msg.session_key());
+        if !super::heuristics::contains_peer_bot_alias(
+            &msg.text.to_ascii_lowercase(),
+            &dyn_peer_names,
+        ) {
+            return;
+        }
+        let mut withdrew = false;
+        if let Some(prev) = self.drain_pending_random_photo_jev_for_sender(msg) {
+            let _ = self.store.update_state(
+                &prev.latest_msg.dedup_key,
+                "filtered",
+                Some("withdrawn_by_plain_peer_call"),
+                step_ts,
+            );
+            withdrew = true;
+        }
+        if let Some(prev) = self.drain_pending_random_photo_batch_for_sender(msg) {
+            let _ = self.store.update_state(
+                &prev.latest_msg.dedup_key,
+                "filtered",
+                Some("withdrawn_by_plain_peer_call"),
+                step_ts,
+            );
+            withdrew = true;
+        }
+        let ref_ts = if msg.timestamp > 0 { msg.timestamp } else { step_ts };
+        let has_recent_photo = !self
+            .buffer
+            .recent_sender_images(gid, &msg.sender_id, ref_ts, 20, true)
+            .1
+            .is_empty();
+        if withdrew || has_recent_photo {
+            self.buffer
+                .mark_sender_at_other(gid, &msg.sender_id, msg.timestamp.max(step_ts));
+        }
+    }
 }
