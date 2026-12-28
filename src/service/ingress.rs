@@ -317,6 +317,7 @@ impl BridgeService {
                 false,
                 &segments,
                 None,
+                None,
                 day_ts,
                 now_ts,
             )

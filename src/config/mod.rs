@@ -144,6 +144,8 @@ pub struct BridgeConfig {
     pub enable_web_search: bool,
     pub serper_api_key: String,
     pub serper_endpoint: String,
+    pub serpapi_api_key: String,
+    pub serpapi_endpoint: String,
     pub anysearch_enabled: bool,
     pub anysearch_endpoint: String,
     pub anysearch_api_key: String,
@@ -280,6 +282,9 @@ impl BridgeConfig {
             serper_api_key: opt_env("SERPER_API_KEY").unwrap_or_default(),
             serper_endpoint: opt_env("SERPER_ENDPOINT")
                 .unwrap_or_else(|| "https://google.serper.dev/search".into()),
+            serpapi_api_key: opt_env("SERPAPI_API_KEY").unwrap_or_default(),
+            serpapi_endpoint: opt_env("SERPAPI_ENDPOINT")
+                .unwrap_or_else(|| "https://serpapi.com/search.json".into()),
             anysearch_enabled: parse_bool("ANYSEARCH_ENABLED", false)?,
             anysearch_endpoint: opt_env("ANYSEARCH_ENDPOINT")
                 .unwrap_or_else(|| "https://api.anysearch.com/v1/search".into()),

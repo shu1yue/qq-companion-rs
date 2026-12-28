@@ -202,24 +202,39 @@ impl WsHub {
         text: &str,
         ack_timeout: Duration,
     ) -> Result<Option<String>, WsDispatchError> {
+        self.send_text_message_with_reply(scene, target_id, text, None, ack_timeout)
+            .await
+    }
+
+    pub async fn send_text_message_with_reply(
+        &self,
+        scene: Scene,
+        target_id: &str,
+        text: &str,
+        reply_to_msg_id: Option<&str>,
+        ack_timeout: Duration,
+    ) -> Result<Option<String>, WsDispatchError> {
         let id_val = parse_numeric_or_str(target_id);
+        let mut segments = Vec::with_capacity(2);
+        if scene == Scene::Group {
+            if let Some(rid) = reply_to_msg_id.map(str::trim).filter(|s| !s.is_empty()) {
+                segments.push(json!({ "type": "reply", "data": { "id": rid } }));
+            }
+        }
+        segments.push(json!({ "type": "text", "data": { "text": text } }));
         let (action, params) = match scene {
             Scene::Private => (
                 "send_private_msg",
                 json!({
                     "user_id": id_val,
-                    "message": [
-                        { "type": "text", "data": { "text": text } }
-                    ]
+                    "message": segments
                 }),
             ),
             Scene::Group => (
                 "send_group_msg",
                 json!({
                     "group_id": id_val,
-                    "message": [
-                        { "type": "text", "data": { "text": text } }
-                    ]
+                    "message": segments
                 }),
             ),
         };

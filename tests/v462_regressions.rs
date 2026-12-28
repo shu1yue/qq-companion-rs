@@ -3696,6 +3696,171 @@ async fn test_v1111_wave1_text_then_image_deep_redistill_guard_and_speaker_const
     );
 }
 
+/// v1.1.20 回归验收：
+/// 1) 群友刚 `@同行Bot` 进入 12s 同行避让窗后，未叫名/未回复本体的补充消息即便 Jev 给出高 `prob_to_bot`，
+///    也必须遵守 `peer_bot_conversation_yield` 避让，绝不靠 `jev_implicit_mention` 抢答；显式叫名仍照常响应；
+/// 2) 慢视频中继期间若群内刷入新消息，首段外发回复自动携带 OneBot `reply` 引用段锚定原消息；普通文字不携带引用。
+#[tokio::test]
+async fn test_v1120_peer_yield_blocks_implicit_mention_and_slow_video_quote() {
+    let tmp = TempDir::new().unwrap();
+    let jev_url = common::spawn_static_jev_systemone(0.85, 0.05, 0.05, 0.80).await;
+    let priv_vcp = MockVcpState::new("私聊正常");
+    let grp_vcp = MockVcpState::new("显式叫我名字就会回呀");
+    let priv_url = spawn_mock_vcp(priv_vcp).await;
+    let grp_url = spawn_mock_vcp(grp_vcp.clone()).await;
+
+    let mut cfg = make_test_config(&tmp, priv_url, grp_url);
+    cfg.jev_endpoint = jev_url;
+    cfg.jev_api_key = "sk-test-jev".to_string();
+    cfg.peer_bot_qq.insert("77777".to_string());
+    cfg.group_debounce_ms = 20;
+    cfg.user_cooldown_seconds = 0;
+    cfg.enable_dynamic_sleep = false;
+
+    let fake_now = Arc::new(AtomicI64::new(1_796_300_000));
+    let clock = fake_now.clone();
+    let store = Store::open(&cfg.data_dir, cfg.timezone_offset_hours).unwrap();
+    let svc = BridgeService::new(cfg.clone(), store.clone())
+        .unwrap()
+        .with_test_hooks(
+            Arc::new(move || clock.load(Ordering::SeqCst)),
+            Arc::new(|_| Some(0.01)),
+            Duration::from_secs(2),
+        );
+    let addr = spawn_bridge(svc).await;
+    let mut ws = connect_test_ws(addr, &cfg.onebot_token, 9627).await;
+
+    let t0 = fake_now.load(Ordering::SeqCst);
+    ws.send_event(json!({
+        "post_type": "message", "message_type": "group", "group_id": 70001,
+        "message_id": "v1120_at_peer", "user_id": 20001, "time": t0,
+        "sender": { "card": "阿甲" },
+        "message": [
+            { "type": "at", "data": { "qq": "77777" } },
+            { "type": "text", "data": { "text": " 那个副本的隐藏地图怎么拿" } }
+        ]
+    }));
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    fake_now.store(t0 + 3, Ordering::SeqCst);
+    ws.send_event(json!({
+        "post_type": "message", "message_type": "group", "group_id": 70001,
+        "message_id": "v1120_followup_peer", "user_id": 20001, "time": t0 + 3,
+        "sender": { "card": "阿甲" },
+        "message": "就是旁边那个锁着的门怎么开呀"
+    }));
+    tokio::time::sleep(Duration::from_millis(180)).await;
+    assert_eq!(grp_vcp.call_count(), 0);
+    assert_eq!(
+        store.get_ledger_state("group:70001:msg:v1120_followup_peer").unwrap(),
+        Some(("filtered".to_string(), Some("peer_bot_conversation_yield".to_string())))
+    );
+
+    fake_now.store(t0 + 5, Ordering::SeqCst);
+    ws.send_event(json!({
+        "post_type": "message", "message_type": "group", "group_id": 70001,
+        "message_id": "v1120_named_ok", "user_id": 20002, "time": t0 + 5,
+        "sender": { "card": "阿乙" },
+        "message": "猫猫帮我看看这条消息正常吗"
+    }));
+    let named_out = ws.recv_outbound().await;
+    assert_eq!(named_out["action"], "send_group_msg");
+    assert_eq!(named_out["params"]["message"][0]["type"], "text");
+
+    let tmp_v = TempDir::new().unwrap();
+    let mut fake_mp4 = vec![0u8; 64];
+    fake_mp4[4..8].copy_from_slice(b"ftyp");
+    fake_mp4[8..12].copy_from_slice(b"isom");
+    let media_app = Router::new()
+        .route("/clip.mp4", axum::routing::get(move || {
+            let b = fake_mp4.clone();
+            async move { b }
+        }))
+        .route("/oss", post(|| async { axum::http::StatusCode::OK }));
+    let media_addr = spawn_http_router(media_app).await;
+    let media_base = format!("http://{media_addr}");
+
+    let ds_app = Router::new()
+        .route("/v1/chat/completions", post(|Json(body): Json<Value>| async move {
+            let model = body["model"].as_str().unwrap_or("");
+            if model.contains("omni") {
+                tokio::time::sleep(Duration::from_millis(260)).await;
+                return Json(json!({
+                    "choices": [{ "message": { "role": "assistant", "content": "视频里一只猫在敲键盘" } }],
+                    "usage": { "prompt_tokens": 900, "completion_tokens": 40 }
+                }));
+            }
+            Json(json!({
+                "choices": [{ "message": { "role": "assistant", "content": "这猫敲代码比我都快" } }],
+                "usage": { "prompt_tokens": 300, "completion_tokens": 20 }
+            }))
+        }))
+        .route("/uploads", axum::routing::get(move || {
+            let host = format!("http://{media_addr}/oss");
+            async move {
+                Json(json!({
+                    "data": {
+                        "upload_host": host, "upload_dir": "test",
+                        "oss_access_key_id": "k", "policy": "p", "signature": "s",
+                        "x_oss_object_acl": "private", "x_oss_forbid_overwrite": "true"
+                    }
+                }))
+            }
+        }));
+    let ds_addr2 = spawn_http_router(ds_app).await;
+    let ds_base2 = format!("http://{ds_addr2}/v1");
+
+    let mut cfg_v = make_test_config(&tmp_v, ds_base2.clone(), ds_base2);
+    cfg_v.vcp_group_agent = "qwen4-max".to_string();
+    cfg_v.vcp_group_casual_agent = "qwen4-max".to_string();
+    cfg_v.vcp_omni_agent = "qwen3.8-omni-flash".to_string();
+    cfg_v.enable_video = true;
+    cfg_v.dashscope_uploads_endpoint = format!("http://{ds_addr2}/uploads");
+    cfg_v.group_debounce_ms = 0;
+    cfg_v.user_cooldown_seconds = 0;
+    cfg_v.enable_dynamic_sleep = false;
+
+    let clock_v = Arc::new(AtomicI64::new(1_796_400_000));
+    let clock_vc = clock_v.clone();
+    let store_v = Store::open(&cfg_v.data_dir, cfg_v.timezone_offset_hours).unwrap();
+    let svc_v = BridgeService::new(cfg_v.clone(), store_v)
+        .unwrap()
+        .with_test_hooks(
+            Arc::new(move || clock_vc.load(Ordering::SeqCst)),
+            Arc::new(|_| Some(0.99)),
+            Duration::from_secs(2),
+        );
+    let addr_v = spawn_bridge(svc_v).await;
+    let mut ws_v = connect_test_ws(addr_v, &cfg_v.onebot_token, 9628).await;
+
+    let tv0 = clock_v.load(Ordering::SeqCst);
+    ws_v.send_event(json!({
+        "post_type": "message", "message_type": "group", "group_id": 70001,
+        "message_id": "v1120_slow_vid_ask", "user_id": 20001, "time": tv0,
+        "sender": { "card": "阿甲" },
+        "message": [
+            { "type": "at", "data": { "qq": "10001" } },
+            { "type": "video", "data": { "file": "clip.mp4", "url": format!("{media_base}/clip.mp4") } },
+            { "type": "text", "data": { "text": " 看看这个视频" } }
+        ]
+    }));
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    clock_v.store(tv0 + 5, Ordering::SeqCst);
+    ws_v.send_event(json!({
+        "post_type": "message", "message_type": "group", "group_id": 70001,
+        "message_id": "v1120_interject", "user_id": 20002, "time": tv0 + 5,
+        "sender": { "card": "阿乙" },
+        "message": "今晚吃啥外卖好呢"
+    }));
+
+    let vid_out = ws_v.recv_outbound().await;
+    assert_eq!(vid_out["action"], "send_group_msg");
+    let segs = vid_out["params"]["message"].as_array().unwrap();
+    assert_eq!(segs[0]["type"], "reply");
+    assert_eq!(segs[0]["data"]["id"], "v1120_slow_vid_ask");
+    assert!(segs[1]["data"]["text"].as_str().unwrap_or("").contains("敲代码"));
+}
+
 
 
 

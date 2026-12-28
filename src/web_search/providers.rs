@@ -291,8 +291,8 @@ async fn call_serper_web(
     })
 }
 
-/// 并发查 Serper `/news`：若带 `tbs` 时间分片被中文 Google News 滤空，自动补打一次无 `tbs` 兜底，
-/// 彻底规避中文突发快讯带 `qdr:d/qdr:w` 偶发返回 0 条的索引怪癖。
+/// 并发查 Serper `/news`：仅当带 `tbs` 正常返回 200 且空结果时，才补打一次无 `tbs` 兜底；
+/// 若遇到 HTTP 4xx/5xx（如 400 Not enough credits）或网络异常则直接短路，绝不白重试第 2 遍。
 async fn call_serper_news_with_fallback(
     http: &SafeHttpClient,
     news_endpoint: &str,
@@ -301,11 +301,13 @@ async fn call_serper_news_with_fallback(
     hl: &'static str,
     news_tbs: Option<&'static str>,
 ) -> Vec<SearchHit> {
-    let hits = call_serper_news(http, news_endpoint, api_key, query, hl, news_tbs).await;
-    if !hits.is_empty() || news_tbs.is_none() {
-        return hits;
+    match call_serper_news(http, news_endpoint, api_key, query, hl, news_tbs).await {
+        Ok(hits) if !hits.is_empty() || news_tbs.is_none() => hits,
+        Ok(_) => call_serper_news(http, news_endpoint, api_key, query, hl, None)
+            .await
+            .unwrap_or_default(),
+        Err(()) => Vec::new(),
     }
-    call_serper_news(http, news_endpoint, api_key, query, hl, None).await
 }
 
 async fn call_serper_news(
@@ -315,7 +317,7 @@ async fn call_serper_news(
     query: &str,
     hl: &'static str,
     news_tbs: Option<&'static str>,
-) -> Vec<SearchHit> {
+) -> Result<Vec<SearchHit>, ()> {
     let mut body = json!({ "q": query, "hl": hl, "num": 5 });
     if let Some(t) = news_tbs {
         body["tbs"] = Value::String(t.to_string());
@@ -332,7 +334,7 @@ async fn call_serper_news(
         Ok(r) => r,
         Err(err) => {
             warn!(query = query, error = %err, "Serper /news 实时快讯请求异常");
-            return Vec::new();
+            return Err(());
         }
     };
     if !resp.status().is_success() {
@@ -341,23 +343,23 @@ async fn call_serper_news(
             status = resp.status().as_u16(),
             "Serper /news 实时快讯返回非 200 状态码"
         );
-        return Vec::new();
+        return Err(());
     }
     let raw = match read_text_strict_limited(resp, SEARCH_JSON_MAX_BYTES).await {
         Ok(s) => s,
         Err(err) => {
             warn!(query = query, error = %err, "读取 Serper /news 响应失败");
-            return Vec::new();
+            return Err(());
         }
     };
     let parsed: SerperNewsResponse = match serde_json::from_str(&raw) {
         Ok(p) => p,
         Err(err) => {
             warn!(query = query, error = %err, "解析 Serper /news JSON 失败");
-            return Vec::new();
+            return Err(());
         }
     };
-    parsed
+    Ok(parsed
         .news
         .into_iter()
         .take(5)
@@ -379,7 +381,7 @@ async fn call_serper_news(
                 date: i.date.map(|d| d.trim().to_string()).filter(|d| !d.is_empty()),
             }
         })
-        .collect()
+        .collect())
 }
 
 pub(super) async fn call_anysearch(

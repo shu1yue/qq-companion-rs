@@ -1903,3 +1903,129 @@ async fn test_v115_tool_budget_keeps_auto_and_falls_back_to_none_on_disobedience
         "兜底重试绝不能把未执行的孤儿 tool_calls 塞进 messages"
     );
 }
+
+/// v1.1.20：Serper 欠费 400 自动熔断直走 Tavily + `/news` 报错不盲重试 + SerpApi Google Lens 以图搜图
+#[tokio::test]
+async fn test_v1120_serper_quota_circuit_breaker_and_serpapi_lens() {
+    use axum::extract::Query;
+    use axum::routing::get;
+    use qq_companion_rs::web_search::WebSearchClient;
+    use std::collections::HashMap;
+
+    let serper_search_hits = Arc::new(AtomicUsize::new(0));
+    let serper_news_hits = Arc::new(AtomicUsize::new(0));
+    let tavily_hits = Arc::new(AtomicUsize::new(0));
+    let serpapi_queries: Arc<Mutex<Vec<HashMap<String, String>>>> = Arc::new(Mutex::new(Vec::new()));
+
+    let ss = serper_search_hits.clone();
+    let sn = serper_news_hits.clone();
+    let tv = tavily_hits.clone();
+    let sq = serpapi_queries.clone();
+
+    let mock_app = Router::new()
+        .route(
+            "/search",
+            post(move || {
+                let ss = ss.clone();
+                async move {
+                    ss.fetch_add(1, Ordering::SeqCst);
+                    (
+                        StatusCode::BAD_REQUEST,
+                        Json(json!({ "message": "Not enough credits" })),
+                    )
+                }
+            }),
+        )
+        .route(
+            "/news",
+            post(move || {
+                let sn = sn.clone();
+                async move {
+                    sn.fetch_add(1, Ordering::SeqCst);
+                    (
+                        StatusCode::BAD_REQUEST,
+                        Json(json!({ "message": "Not enough credits" })),
+                    )
+                }
+            }),
+        )
+        .route(
+            "/tavily",
+            post(move || {
+                let tv = tv.clone();
+                async move {
+                    tv.fetch_add(1, Ordering::SeqCst);
+                    Json(json!({
+                        "results": [{
+                            "title": "Tavily 兜底快讯",
+                            "url": "https://example.com/tavily-hit",
+                            "content": "熔断生效后直走 Tavily 返回正常结果"
+                        }]
+                    }))
+                }
+            }),
+        )
+        .route(
+            "/serpapi/search.json",
+            get(move |Query(params): Query<HashMap<String, String>>| {
+                let sq = sq.clone();
+                async move {
+                    sq.lock().unwrap().push(params);
+                    Json(json!({
+                        "knowledge_graph": [{ "title": "银狼", "subtitle": "崩坏：星穹铁道" }],
+                        "visual_matches": [{
+                            "position": 1,
+                            "title": "银狼 角色立绘 - 米游社",
+                            "link": "https://www.miyoushe.com/sr/article/12345",
+                            "source": "米游社"
+                        }]
+                    }))
+                }
+            }),
+        );
+    let mock_addr = spawn_http_router(mock_app).await;
+
+    let tmp = TempDir::new().unwrap();
+    let mut cfg = make_test_config(
+        &tmp,
+        "http://127.0.0.1:9/v1".to_string(),
+        "http://127.0.0.1:9/v1".to_string(),
+    );
+    cfg.serper_api_key = "exhausted-serper-key".to_string();
+    cfg.serper_endpoint = format!("http://{mock_addr}/search");
+    cfg.tavily_api_key = "tavily-ok-key".to_string();
+    cfg.tavily_endpoint = format!("http://{mock_addr}/tavily");
+
+    let client = WebSearchClient::from_config(&cfg).unwrap().unwrap();
+    let out1 = client.search("最新游戏公告", Some("week"), false).await.unwrap();
+    assert_eq!(out1.provider, "tavily");
+    assert_eq!(serper_search_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(serper_news_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(tavily_hits.load(Ordering::SeqCst), 1);
+
+    let out2 = client.search("第二轮检索", Some("day"), false).await.unwrap();
+    assert_eq!(out2.provider, "tavily");
+    assert_eq!(serper_search_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(serper_news_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(tavily_hits.load(Ordering::SeqCst), 2);
+
+    let mut cfg_lens = cfg.clone();
+    cfg_lens.serper_api_key.clear();
+    cfg_lens.serpapi_api_key = "serpapi-secret-test".to_string();
+    cfg_lens.serpapi_endpoint = format!("http://{mock_addr}/serpapi/search.json");
+
+    let lens_client = WebSearchClient::from_config(&cfg_lens).unwrap().unwrap();
+    assert!(lens_client.supports_reverse_image_search());
+    let lens_out = lens_client
+        .reverse_image_search("https://example.com/silverwolf.png", Some("zh-cn"))
+        .await
+        .unwrap();
+    assert_eq!(lens_out.provider, "serpapi_lens");
+    assert!(lens_out.formatted_text.contains("银狼 (崩坏：星穹铁道)"));
+    assert_eq!(lens_out.urls, vec!["https://www.miyoushe.com/sr/article/12345"]);
+
+    let captured = serpapi_queries.lock().unwrap();
+    assert_eq!(captured.len(), 1);
+    assert_eq!(captured[0].get("engine").map(String::as_str), Some("google_lens"));
+    assert_eq!(captured[0].get("hl").map(String::as_str), Some("zh-cn"));
+}

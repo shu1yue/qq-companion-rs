@@ -56,6 +56,7 @@ impl BridgeConfig {
         validate_optional_http_url("JEV_ENDPOINT", &self.jev_endpoint)?;
         validate_optional_http_url("JEV_GOOGLE_ENDPOINT", &self.jev_google_endpoint)?;
         validate_optional_http_url("SERPER_ENDPOINT", &self.serper_endpoint)?;
+        validate_optional_http_url("SERPAPI_ENDPOINT", &self.serpapi_endpoint)?;
         validate_optional_http_url("ANYSEARCH_ENDPOINT", &self.anysearch_endpoint)?;
         validate_optional_http_url("TAVILY_ENDPOINT", &self.tavily_endpoint)?;
         validate_optional_http_url("TAVILY_EXTRACT_ENDPOINT", &self.tavily_extract_endpoint)?;

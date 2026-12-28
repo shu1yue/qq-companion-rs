@@ -434,6 +434,8 @@ pub fn make_test_config(tmp: &TempDir, priv_url: String, grp_url: String) -> Bri
         enable_web_search: true,
         serper_api_key: String::new(),
         serper_endpoint: "https://google.serper.dev/search".to_string(),
+        serpapi_api_key: String::new(),
+        serpapi_endpoint: "https://serpapi.com/search.json".to_string(),
         anysearch_enabled: false,
         anysearch_endpoint: "https://api.anysearch.com/v1/search".to_string(),
         anysearch_api_key: String::new(),

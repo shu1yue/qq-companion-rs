@@ -433,6 +433,8 @@ impl BridgeService {
         );
 
         let allow_open_followup = !batch.is_peer_bot;
+        let reply_to_msg_id =
+            self.slow_video_reply_quote_id(msg, batch, &vcp_ok, quota_guard.reserve_ts);
         let outcome = self
             .dispatch_segments(
                 msg,
@@ -441,6 +443,7 @@ impl BridgeService {
                 batch.followup_was_active,
                 &segments,
                 voice_plan,
+                reply_to_msg_id,
                 quota_guard.reserve_ts,
                 done_ts,
             )

@@ -10,13 +10,17 @@ pub use url_guard::{extract_http_urls_from_text, normalize_url_for_allowlist};
 
 use crate::config::BridgeConfig;
 use crate::net::{NetError, SafeHttpClient};
-use crate::util::truncate_chars;
+use crate::util::{lock_unpoisoned, truncate_chars};
+use lens::SerpApiConfig;
 use providers::{call_anysearch, call_serper, AnySearchConfig, SerperConfig};
 use std::collections::HashSet;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tavily::{call_tavily, TavilyConfig};
 use tracing::{info, warn};
 use url_guard::{extract_short_domain, normalize_dedup_url};
+
+const QUOTA_BLOCKED_COOLDOWN: Duration = Duration::from_secs(30 * 60);
 
 #[derive(Debug, Clone)]
 pub struct WebSearchOutput {
@@ -56,6 +60,9 @@ pub struct WebSearchClient {
     api_http: SafeHttpClient,
     fetch_http: SafeHttpClient,
     serper: Option<SerperConfig>,
+    serpapi: Option<SerpApiConfig>,
+    serper_blocked_until: Arc<Mutex<Option<Instant>>>,
+    serpapi_blocked_until: Arc<Mutex<Option<Instant>>>,
     anysearch: Option<AnySearchConfig>,
     anysearch_timeout_ms: u64,
     tavily: Option<TavilyConfig>,
@@ -70,6 +77,17 @@ impl WebSearchClient {
             Some(SerperConfig {
                 api_key: cfg.serper_api_key.trim().to_string(),
                 endpoint: cfg.serper_endpoint.trim().to_string(),
+            })
+        } else {
+            None
+        };
+
+        let serpapi = if !cfg.serpapi_api_key.trim().is_empty()
+            && !cfg.serpapi_endpoint.trim().is_empty()
+        {
+            Some(SerpApiConfig {
+                api_key: cfg.serpapi_api_key.trim().to_string(),
+                endpoint: cfg.serpapi_endpoint.trim().to_string(),
             })
         } else {
             None
@@ -96,7 +114,7 @@ impl WebSearchClient {
             None
         };
 
-        if serper.is_none() && anysearch.is_none() && tavily.is_none() {
+        if serper.is_none() && serpapi.is_none() && anysearch.is_none() && tavily.is_none() {
             return Ok(None);
         }
 
@@ -116,6 +134,9 @@ impl WebSearchClient {
             api_http,
             fetch_http,
             serper,
+            serpapi,
+            serper_blocked_until: Arc::new(Mutex::new(None)),
+            serpapi_blocked_until: Arc::new(Mutex::new(None)),
             anysearch,
             anysearch_timeout_ms: cfg.anysearch_timeout_ms.max(500),
             tavily,
@@ -136,11 +157,45 @@ impl WebSearchClient {
         self
     }
 
+    fn is_serper_cooling(&self) -> bool {
+        lock_unpoisoned(&self.serper_blocked_until).is_some_and(|until| Instant::now() < until)
+    }
+
+    fn is_serpapi_cooling(&self) -> bool {
+        lock_unpoisoned(&self.serpapi_blocked_until).is_some_and(|until| Instant::now() < until)
+    }
+
+    fn trip_serper_cooldown_if_quota_err(&self, err: &str) {
+        if is_quota_or_auth_error(err) {
+            *lock_unpoisoned(&self.serper_blocked_until) =
+                Some(Instant::now() + QUOTA_BLOCKED_COOLDOWN);
+            warn!(
+                cooldown_secs = QUOTA_BLOCKED_COOLDOWN.as_secs(),
+                error = %err,
+                "Serper 额度耗尽或鉴权失败，启动长冷却熔断并自动绕行备用引擎"
+            );
+        }
+    }
+
+    fn trip_serpapi_cooldown_if_quota_err(&self, err: &str) {
+        if is_quota_or_auth_error(err) {
+            *lock_unpoisoned(&self.serpapi_blocked_until) =
+                Some(Instant::now() + QUOTA_BLOCKED_COOLDOWN);
+            warn!(
+                cooldown_secs = QUOTA_BLOCKED_COOLDOWN.as_secs(),
+                error = %err,
+                "SerpApi 额度耗尽或鉴权失败，启动长冷却熔断"
+            );
+        }
+    }
+
     pub fn supports_reverse_image_search(&self) -> bool {
-        self.serper
-            .as_ref()
-            .and_then(|s| lens::derive_serper_lens_endpoint(&s.endpoint))
-            .is_some()
+        self.serpapi.is_some()
+            || self
+                .serper
+                .as_ref()
+                .and_then(|s| lens::derive_serper_lens_endpoint(&s.endpoint))
+                .is_some()
     }
 
     pub async fn reverse_image_search(
@@ -148,10 +203,43 @@ impl WebSearchClient {
         image_url: &str,
         hl: Option<&str>,
     ) -> Result<WebSearchOutput, String> {
-        let Some(serper) = self.serper.as_ref() else {
-            return Err("未配置 Serper 密钥，无法调用 Google Lens 以图搜图".to_string());
-        };
-        lens::call_serper_lens(&self.api_http, serper, image_url, hl.unwrap_or("zh-cn")).await
+        let lang = hl.unwrap_or("zh-cn");
+        let serper_lens_ready = self
+            .serper
+            .as_ref()
+            .filter(|s| lens::derive_serper_lens_endpoint(&s.endpoint).is_some());
+        let mut last_err: Option<String> = None;
+
+        if let Some(serpapi) = self.serpapi.as_ref() {
+            if !self.is_serpapi_cooling() || serper_lens_ready.is_none() {
+                match lens::call_serpapi_lens(&self.api_http, serpapi, image_url, lang).await {
+                    Ok(out) => return Ok(out),
+                    Err(err) => {
+                        self.trip_serpapi_cooldown_if_quota_err(&err);
+                        if serper_lens_ready.is_some() {
+                            warn!(error = %err, "SerpApi Lens 失败，自动回落至 Serper Lens");
+                        }
+                        last_err = Some(err);
+                    }
+                }
+            }
+        }
+
+        if let Some(serper) = serper_lens_ready {
+            if !self.is_serper_cooling() || last_err.is_none() {
+                match lens::call_serper_lens(&self.api_http, serper, image_url, lang).await {
+                    Ok(out) => return Ok(out),
+                    Err(err) => {
+                        self.trip_serper_cooldown_if_quota_err(&err);
+                        return Err(err);
+                    }
+                }
+            }
+        }
+
+        Err(last_err.unwrap_or_else(|| {
+            "未配置 SerpApi 或 Serper 密钥，无法调用 Google Lens 以图搜图".to_string()
+        }))
     }
 
     pub async fn search(
@@ -200,7 +288,12 @@ impl WebSearchClient {
         time_range: Option<&str>,
         t0: Instant,
     ) -> Option<WebSearchOutput> {
-        match (self.serper.as_ref(), self.anysearch.as_ref()) {
+        let has_fallback = self.anysearch.is_some() || self.tavily.is_some();
+        let active_serper = self
+            .serper
+            .as_ref()
+            .filter(|_| !(has_fallback && self.is_serper_cooling()));
+        match (active_serper, self.anysearch.as_ref()) {
             (Some(serp), Some(any)) => {
                 let any_ms = self.anysearch_timeout_ms;
                 let (serp_res, any_res) = tokio::join!(
@@ -222,7 +315,10 @@ impl WebSearchClient {
                 match serp_res {
                     Ok(b) if !b.hits.is_empty() || !b.highlights.is_empty() => batches.push(b),
                     Ok(_) => serper_ok_empty = true,
-                    Err(err) => warn!(query = q, error = %err, "Serper 谷歌搜索异常"),
+                    Err(err) => {
+                        self.trip_serper_cooldown_if_quota_err(&err);
+                        warn!(query = q, error = %err, "Serper 谷歌搜索异常");
+                    }
                 }
                 match any_res {
                     Ok(b) if !b.hits.is_empty() || !b.highlights.is_empty() => batches.push(b),
@@ -254,7 +350,10 @@ impl WebSearchClient {
                     }
                     warn!(query = q, "Serper 返回空结果，尝试降级至 Tavily");
                 }
-                Err(err) => warn!(query = q, error = %err, "Serper 谷歌搜索异常，自动降级至 Tavily"),
+                Err(err) => {
+                    self.trip_serper_cooldown_if_quota_err(&err);
+                    warn!(query = q, error = %err, "Serper 谷歌搜索异常，自动降级至 Tavily");
+                }
             },
             (None, Some(any)) => match call_anysearch(&self.api_http, any, q).await {
                 Ok(b) if !b.hits.is_empty() || !b.highlights.is_empty() => {
@@ -293,6 +392,19 @@ impl WebSearchClient {
         )
         .await
     }
+}
+
+fn is_quota_or_auth_error(err: &str) -> bool {
+    let lower = err.to_ascii_lowercase();
+    lower.contains("not enough credits")
+        || lower.contains("run out of searches")
+        || lower.contains("http 401")
+        || lower.contains("http 402")
+        || lower.contains("http 403")
+        || lower.contains("http 429")
+        || lower.contains("unauthorized")
+        || lower.contains("invalid api key")
+        || lower.contains("quota")
 }
 
 fn log_search_ok(out: &WebSearchOutput, query: &str) {

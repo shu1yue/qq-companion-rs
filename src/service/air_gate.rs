@@ -317,7 +317,7 @@ impl BridgeService {
                         step_ts,
                     )
                 } else {
-                    self.decide_ambient_air(&msg, &verdict, &combined_eval_base, &peer_bot_names, entry.eligible_for_random, ctx, step_ts)
+                    self.decide_ambient_air(&msg, &verdict, &combined_eval_base, &peer_bot_names, entry.eligible_for_random, entry.is_reply_to_bot, ctx, step_ts)
                 };
                 match picked {
                     Some(t) => t,
@@ -479,6 +479,7 @@ impl BridgeService {
         combined_eval_base: &str,
         peer_bot_names: &[String],
         eligible_for_random: bool,
+        is_reply_to_bot: bool,
         ctx: &AirGateContext,
         step_ts: i64,
     ) -> Option<TriggerKind> {
@@ -492,6 +493,10 @@ impl BridgeService {
         }
         if verdict.prob_value_risk >= 0.55 && verdict.prob_to_bot < 0.65 {
             self.mark_air_filtered(&msg.dedup_key, "jev_value_risk_veto", step_ts);
+            return None;
+        }
+        if ctx.in_peer_bot_yield && !msg.name_matched && !is_reply_to_bot {
+            self.mark_air_filtered(&msg.dedup_key, "peer_bot_conversation_yield", step_ts);
             return None;
         }
         if verdict.prob_to_bot >= 0.62 && verdict.prob_peer_veto < 0.48 {

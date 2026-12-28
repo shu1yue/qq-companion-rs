@@ -44,6 +44,29 @@ impl BridgeService {
         true
     }
 
+    /// 慢视频中继期间若群聊已有后续新发言，首段文本保留 QQ 原消息引用，避免回复落到无关新话题下方造成视觉错位。
+    pub(super) fn slow_video_reply_quote_id<'a>(
+        &self,
+        msg: &'a NormalizedMessage,
+        batch: &super::DispatchedBatch,
+        vcp_ok: &crate::models::VcpResult,
+        reserve_ts: i64,
+    ) -> Option<&'a str> {
+        if msg.scene != Scene::Group || vcp_ok.usage.relay_input_tokens == 0 {
+            return None;
+        }
+        let gid = msg.group_id.as_deref()?;
+        let rid = msg.platform_message_id.trim();
+        if rid.is_empty() {
+            return None;
+        }
+        let anchor_ts = msg.timestamp.min(reserve_ts);
+        let newer = self
+            .buffer
+            .count_messages_since(gid, anchor_ts, &batch.coalesced_msg_ids);
+        (newer >= 1).then_some(rid)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn dispatch_segments(
         &self,
@@ -53,6 +76,7 @@ impl BridgeService {
         in_existing_followup: bool,
         segments: &[String],
         voice_plan: Option<VoiceDispatchPlan>,
+        reply_to_msg_id: Option<&str>,
         day_ts: i64,
         now_ts: i64,
     ) -> DispatchOutcome {
@@ -110,9 +134,16 @@ impl BridgeService {
                         break;
                     }
                 }
+                let seg_reply_id = if idx == 0 { reply_to_msg_id } else { None };
                 match self
                     .ws_hub
-                    .send_text_message(msg.scene, msg.target_id(), seg, self.ws_ack_timeout)
+                    .send_text_message_with_reply(
+                        msg.scene,
+                        msg.target_id(),
+                        seg,
+                        seg_reply_id,
+                        self.ws_ack_timeout,
+                    )
                     .await
                 {
                     Ok(maybe_msg_id) => {
