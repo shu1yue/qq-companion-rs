@@ -148,10 +148,17 @@ impl VcpUsage {
 }
 
 #[derive(Debug, Clone)]
+pub struct GeneratedImageAttachment {
+    pub image_url: String,
+    pub guard: crate::store::ImageGenReserveGuard,
+}
+
+#[derive(Debug, Clone)]
 pub struct VcpResult {
     pub raw_text: String,
     pub usage: VcpUsage,
     pub model: String,
+    pub generated_images: Vec<GeneratedImageAttachment>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

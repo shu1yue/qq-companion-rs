@@ -141,6 +141,12 @@ pub struct BridgeConfig {
     pub tts_max_chars: usize,
     pub tts_daily_limit: u64,
     pub tts_cooldown_seconds: i64,
+    pub enable_image_gen: bool,
+    pub image_gen_endpoint: String,
+    pub image_gen_model: String,
+    pub image_gen_default_size: String,
+    pub image_gen_daily_limit: u64,
+    pub image_gen_cooldown_seconds: i64,
     pub enable_web_search: bool,
     pub serper_api_key: String,
     pub serper_endpoint: String,
@@ -278,6 +284,15 @@ impl BridgeConfig {
             tts_max_chars: parse_num("TTS_MAX_CHARS", 90)?,
             tts_daily_limit: parse_num("TTS_DAILY_LIMIT", 25)?,
             tts_cooldown_seconds: parse_num("TTS_COOLDOWN_SECONDS", 120)?,
+            enable_image_gen: parse_bool("ENABLE_IMAGE_GEN", false)?,
+            image_gen_endpoint: opt_env("IMAGE_GEN_ENDPOINT").unwrap_or_else(|| {
+                "https://dashscope.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation".into()
+            }),
+            image_gen_model: opt_env("IMAGE_GEN_MODEL").unwrap_or_else(|| "qwen-image-3.5".into()),
+            image_gen_default_size: opt_env("IMAGE_GEN_DEFAULT_SIZE")
+                .unwrap_or_else(|| "1024*1024".into()),
+            image_gen_daily_limit: parse_num("IMAGE_GEN_DAILY_LIMIT", 10)?,
+            image_gen_cooldown_seconds: parse_num("IMAGE_GEN_COOLDOWN_SECONDS", 180)?,
             enable_web_search: parse_bool("ENABLE_WEB_SEARCH", true)?,
             serper_api_key: opt_env("SERPER_API_KEY").unwrap_or_default(),
             serper_endpoint: opt_env("SERPER_ENDPOINT")

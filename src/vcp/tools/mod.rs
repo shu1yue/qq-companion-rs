@@ -1,17 +1,22 @@
 mod image;
+mod image_gen;
 mod media;
 mod web;
 
 use crate::config::BridgeConfig;
 use crate::media::ResolvedImage;
-use crate::models::{TriggerKind, VcpUsage};
+use crate::models::{GeneratedImageAttachment, Scene, TriggerKind, VcpUsage};
+use crate::net::SafeHttpClient;
 use crate::store::Store;
 use crate::util::truncate_chars;
+use crate::vcp::protocol::ChatMessage;
 use crate::video::VideoRelayClient;
 use crate::web_search::{normalize_url_for_allowlist, WebSearchClient};
 use crate::ws::WsHub;
 use serde_json::Value;
 use std::collections::HashSet;
+use std::sync::atomic::AtomicBool;
+use std::sync::Mutex;
 
 /// 单轮工具调用总返回字符天花板，防止多工具并发输出把上下文撑爆到 40k+ tokens。
 const MAX_TOOL_OUTPUT_CHARS_PER_ROUND: usize = 5500;
@@ -23,11 +28,26 @@ pub(super) struct ToolCallOutput {
     pub(super) relay_usage: VcpUsage,
 }
 
+impl ToolCallOutput {
+    pub(super) fn text(call_id: String, content: impl Into<String>) -> Self {
+        Self {
+            call_id,
+            content: content.into(),
+            discovered_urls: Vec::new(),
+            relay_usage: VcpUsage::default(),
+        }
+    }
+}
+
 pub(super) struct ToolExecutionContext<'a> {
+    pub(super) cfg: &'a BridgeConfig,
+    pub(super) api_http: Option<&'a SafeHttpClient>,
     pub(super) web_search: Option<&'a WebSearchClient>,
     pub(super) video_relay: Option<&'a VideoRelayClient>,
     pub(super) store: Option<&'a Store>,
     pub(super) ws_hub: Option<&'a WsHub>,
+    pub(super) scene: Scene,
+    pub(super) sender_id: &'a str,
     pub(super) scope: &'a str,
     pub(super) trigger: TriggerKind,
     pub(super) now_ts: i64,
@@ -36,6 +56,8 @@ pub(super) struct ToolExecutionContext<'a> {
     pub(super) group_context_block: Option<&'a str>,
     pub(super) private_history: &'a [(String, String)],
     pub(super) images: &'a [ResolvedImage],
+    pub(super) image_gen_used: &'a AtomicBool,
+    pub(super) generated_images: &'a Mutex<Vec<GeneratedImageAttachment>>,
 }
 
 /// 统一插件化工具注册表：
@@ -46,6 +68,7 @@ pub(super) struct ToolRegistry {
     has_web_fetch: bool,
     has_inspect_media: bool,
     has_reverse_image_search: bool,
+    has_image_gen: bool,
 }
 
 impl ToolRegistry {
@@ -60,11 +83,15 @@ impl ToolRegistry {
         let has_reverse_image_search = has_web_search
             && cfg.enable_image
             && web_search.is_some_and(|w| w.supports_reverse_image_search());
+        let has_image_gen = cfg.enable_image_gen
+            && !cfg.image_gen_endpoint.trim().is_empty()
+            && !cfg.image_gen_model.trim().is_empty();
         Self {
             has_web_search,
             has_web_fetch,
             has_inspect_media,
             has_reverse_image_search,
+            has_image_gen,
         }
     }
 
@@ -73,6 +100,7 @@ impl ToolRegistry {
             && !self.has_web_fetch
             && !self.has_inspect_media
             && !self.has_reverse_image_search
+            && !self.has_image_gen
     }
 
     pub(super) fn has_web_search(&self) -> bool {
@@ -87,9 +115,13 @@ impl ToolRegistry {
         self.has_reverse_image_search
     }
 
+    pub(super) fn has_image_gen(&self) -> bool {
+        self.has_image_gen
+    }
+
     /// 严格按固定顺序生成 OpenAI Function Calling 工具定义列表（跨触发类型一字不变，保 KV Cache）
     pub(super) fn schemas(&self) -> Vec<Value> {
-        let mut defs = Vec::with_capacity(4);
+        let mut defs = Vec::with_capacity(5);
         if self.has_web_search {
             defs.push(web::web_search_schema());
         }
@@ -101,6 +133,9 @@ impl ToolRegistry {
         }
         if self.has_reverse_image_search {
             defs.push(image::reverse_image_search_schema());
+        }
+        if self.has_image_gen {
+            defs.push(image_gen::generate_image_schema());
         }
         defs
     }
@@ -126,12 +161,13 @@ impl ToolRegistry {
             "reverse_image_search" if self.has_reverse_image_search => {
                 image::execute_reverse_image_search(call_id, raw_args, ctx).await
             }
-            other => ToolCallOutput {
+            "generate_image" if self.has_image_gen => {
+                image_gen::execute_generate_image(call_id, raw_args, ctx).await
+            }
+            other => ToolCallOutput::text(
                 call_id,
-                content: format!("（未知或未启用的工具：{other}，请直接基于已有线索回答）"),
-                discovered_urls: Vec::new(),
-                relay_usage: VcpUsage::default(),
-            },
+                format!("（未知或未启用的工具：{other}，请直接基于已有线索回答）"),
+            ),
         }
     }
 }
@@ -181,6 +217,33 @@ pub(super) fn collect_allowlist_urls(target: &mut HashSet<String>, urls: &[Strin
         let norm = normalize_url_for_allowlist(u);
         if !norm.is_empty() {
             target.insert(norm);
+        }
+    }
+}
+
+pub(super) fn append_round_tool_results(
+    messages: &mut Vec<ChatMessage>,
+    allowed_fetch_urls: &mut HashSet<String>,
+    total_usage: &mut VcpUsage,
+    outputs: Vec<ToolCallOutput>,
+    is_last_tool_round: bool,
+    cache_last_tool_5m: bool,
+) {
+    let last_idx = outputs.len().saturating_sub(1);
+    for (idx, mut out) in outputs.into_iter().enumerate() {
+        if !out.relay_usage.is_empty() {
+            total_usage.add_assign(&out.relay_usage);
+        }
+        collect_allowlist_urls(allowed_fetch_urls, &out.discovered_urls);
+        if is_last_tool_round && idx == last_idx {
+            out.content.push_str(
+                "\n\n【系统硬性提示：本轮工具调用额度已全部用完，接下来将关闭所有搜索、查梗、读网页与点播工具。请立即整合上方已查到的全部线索直接给出完整、利落的最终答复；严禁输出“再确认下/稍等我继续查/我去核对一下”等未完成过渡语！】",
+            );
+        }
+        if cache_last_tool_5m && idx == last_idx {
+            messages.push(ChatMessage::tool_result_cached_5m(out.call_id, out.content));
+        } else {
+            messages.push(ChatMessage::tool_result(out.call_id, out.content));
         }
     }
 }

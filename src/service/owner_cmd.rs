@@ -71,8 +71,9 @@ pub(super) fn estimate_daily_cost_cny(snap: &MetricsSnapshot, _cache_mode: Cache
     let distill_cost = (distill_miss as f64) * 0.3e-6
         + (snap.distill_cache_hit_tokens as f64) * 0.06e-6
         + (snap.distill_output_tokens as f64) * 1.2e-6;
+    let image_gen_cost = (snap.image_gen_calls as f64) * 0.08;
 
-    main_cost + relay_cost + distill_cost
+    main_cost + relay_cost + distill_cost + image_gen_cost
 }
 
 impl BridgeService {
@@ -425,7 +426,7 @@ impl BridgeService {
                     snap.model_failures
                 ),
                 format!(
-                    "Token：入 {:.1}k（命中 {:.1}k / {:.1}%）出 {:.1}k | 记忆折提 {} 次 | 语音 {} 条 | 视频 {} 次 | 估算 ¥{:.2}",
+                    "Token：入 {:.1}k（命中 {:.1}k / {:.1}%）出 {:.1}k | 记忆折提 {} 次 | 语音 {} 条 | 视频 {} 次 | 画图 {} 张 | 估算 ¥{:.2}",
                     snap.input_tokens as f64 / 1000.0,
                     snap.cache_hit_tokens as f64 / 1000.0,
                     hit_pct,
@@ -433,6 +434,7 @@ impl BridgeService {
                     snap.distill_calls,
                     snap.tts_replies,
                     snap.video_relay_calls,
+                    snap.image_gen_calls,
                     estimate_daily_cost_cny(&snap, self.cfg.cache_mode)
                 ),
             ]

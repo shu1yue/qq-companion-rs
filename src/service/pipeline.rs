@@ -233,8 +233,7 @@ impl BridgeService {
         if self.drop_if_stale_random_reply(
             msg,
             trigger,
-            batch.is_peer_bot,
-            &batch.coalesced_msg_ids,
+            batch,
             &vcp_ok,
             quota_guard,
             reserve_ts,

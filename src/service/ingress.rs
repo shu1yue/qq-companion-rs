@@ -318,6 +318,7 @@ impl BridgeService {
                 &segments,
                 None,
                 None,
+                &[],
                 day_ts,
                 now_ts,
             )

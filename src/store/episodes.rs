@@ -71,6 +71,21 @@ impl Store {
         Ok(inserted)
     }
 
+    /// 读取当前作用域最近一条阶段胶囊的关键词（供下一批热窗溢出折叠作跨段只读主题锚点，防跨窗猜错作品名）。
+    pub fn latest_episode_keywords(&self, scope: &str) -> Option<String> {
+        let conn = lock_unpoisoned(&self.conn);
+        conn.query_row(
+            "SELECT keywords FROM memory_episodes WHERE scope = ?1 AND TRIM(keywords) != '' ORDER BY id DESC LIMIT 1",
+            params![scope],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()
+        .ok()
+        .flatten()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    }
+
     /// 读取常驻情景胶囊（严格按 `id ASC` 尾追加顺序）：
     /// 保留最近 `active_window_secs`（如 72 小时）内的全部胶囊，且保底至少保留最近 `min_keep_count`（如 30 条）防冷群失忆，
     /// 最多 `max_active` 条（默认 40）控制前缀体积。

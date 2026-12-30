@@ -85,6 +85,7 @@ pub struct MetricsSnapshot {
     pub tts_replies: u64,
     pub tts_chars: u64,
     pub video_relay_calls: u64,
+    pub image_gen_calls: u64,
     pub ledger_total_events: u64,
     pub per_scope: BTreeMap<String, ScopeUsageSnapshot>,
 }
@@ -450,6 +451,7 @@ impl Store {
             tts_replies: *map.get("tts_replies").unwrap_or(&0),
             tts_chars: *map.get("tts_chars").unwrap_or(&0),
             video_relay_calls: *map.get("video_relay_calls").unwrap_or(&0),
+            image_gen_calls: *map.get("image_gen_calls").unwrap_or(&0),
             ledger_total_events: ledger_total.max(0) as u64,
             per_scope,
         })

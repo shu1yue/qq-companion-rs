@@ -1,0 +1,171 @@
+use super::{ToolCallOutput, ToolExecutionContext};
+use crate::models::{GeneratedImageAttachment, Scene, TriggerKind};
+use crate::store::ImageGenReserveOutcome;
+use crate::util::lock_unpoisoned;
+use serde_json::{json, Value};
+use std::sync::atomic::Ordering;
+use tracing::warn;
+
+pub(super) fn generate_image_schema() -> Value {
+    json!({
+        "type": "function",
+        "function": {
+            "name": "generate_image",
+            "description": "使用阿里云百炼 Qwen-Image-3.5 生成全新图片，或基于本轮附带/引用的图片进行图生图与局部编辑（P图/换风格/加元素/改背景）。严格限制：仅当对方明确要求你画图、生图、出图或 P 图改图时才可调用；普通闲聊、随机插嘴或仅讨论别人发的图时绝对禁止调用。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "prompt": {
+                        "type": "string",
+                        "description": "清晰具体的中文或英文画面/编辑描述（<=800字）：文生图写清主体、构图、画风与光线；改图写清要修改哪些地方、保留哪些原图元素。"
+                    },
+                    "aspect_ratio": {
+                        "type": "string",
+                        "enum": ["1:1", "16:9", "9:16", "4:3", "3:4"],
+                        "description": "输出画幅比例：头像/表情/方图选 1:1（默认），横屏壁纸/场景选 16:9，竖屏手机壁纸/全身立绘选 9:16 或 3:4。"
+                    },
+                    "reference_image_indices": {
+                        "type": "array",
+                        "items": { "type": "integer", "minimum": 1 },
+                        "maxItems": 3,
+                        "description": "可选：改图/图生图时填写要参考的本轮附带图片序号（1-based，如 [1] 表示修改第 1 张图，最多 3 张）；纯文生图请勿填写或留空。"
+                    }
+                },
+                "required": ["prompt"]
+            }
+        }
+    })
+}
+
+pub(super) async fn execute_generate_image(
+    call_id: String,
+    raw_args: &str,
+    ctx: &ToolExecutionContext<'_>,
+) -> ToolCallOutput {
+    if !matches!(ctx.trigger, TriggerKind::PrivateChat | TriggerKind::GroupMention) {
+        return ToolCallOutput::text(
+            call_id,
+            "（当前非明确点名画图请求，禁止主动生图；请正常用文字回复或输出 <NO_REPLY>）",
+        );
+    }
+
+    let args: Value = match serde_json::from_str(raw_args) {
+        Ok(v) => v,
+        Err(_) => {
+            return ToolCallOutput::text(
+                call_id,
+                "（generate_image 参数 JSON 格式无效，请用文字正常回应或让对方重新描述需求）",
+            );
+        }
+    };
+    let prompt = args
+        .get("prompt")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if prompt.is_empty() {
+        return ToolCallOutput::text(
+            call_id,
+            "（缺少生图描述 prompt，请先确认对方想画什么再行动）",
+        );
+    }
+
+    if ctx.image_gen_used.swap(true, Ordering::SeqCst) {
+        return ToolCallOutput::text(
+            call_id,
+            "（本轮已经生成过一张图片，单次回复最多出一张图，请直接结合已生成的图回复）",
+        );
+    }
+
+    let Some(store) = ctx.store else {
+        ctx.image_gen_used.store(false, Ordering::SeqCst);
+        return ToolCallOutput::text(call_id, "（生图配额存储未就绪，暂不可用）");
+    };
+    let Some(api_http) = ctx.api_http else {
+        ctx.image_gen_used.store(false, Ordering::SeqCst);
+        return ToolCallOutput::text(call_id, "（生图客户端未就绪，暂不可用）");
+    };
+
+    let bypass_user_cd =
+        ctx.scene == Scene::Private && !ctx.cfg.owner_qq.is_empty() && ctx.sender_id == ctx.cfg.owner_qq;
+    let guard = match store.try_reserve_image_gen_slot(
+        ctx.scope,
+        ctx.sender_id,
+        bypass_user_cd,
+        ctx.cfg.image_gen_daily_limit,
+        ctx.cfg.image_gen_cooldown_seconds,
+        ctx.now_ts,
+    ) {
+        Ok(ImageGenReserveOutcome::Reserved(g)) => g,
+        Ok(ImageGenReserveOutcome::DailyLimitReached { used, limit }) => {
+            ctx.image_gen_used.store(false, Ordering::SeqCst);
+            return ToolCallOutput::text(
+                call_id,
+                format!(
+                    "（今日全群画图额度已用满 {used}/{limit} 张，请用自然俏皮的语气告诉对方今天画笔额度用完了、明天再画，切勿编造图片链接）"
+                ),
+            );
+        }
+        Ok(ImageGenReserveOutcome::CooldownActive { remaining_secs }) => {
+            ctx.image_gen_used.store(false, Ordering::SeqCst);
+            return ToolCallOutput::text(
+                call_id,
+                format!(
+                    "（对方刚画完不久，画图冷却还剩约 {remaining_secs} 秒，请自然提示稍等片刻再喊我画）"
+                ),
+            );
+        }
+        Err(err) => {
+            ctx.image_gen_used.store(false, Ordering::SeqCst);
+            warn!(error = %err, "预占生图配额失败");
+            return ToolCallOutput::text(call_id, "（生图配额校验异常，本次未生成图片）");
+        }
+    };
+
+    let aspect_ratio = args.get("aspect_ratio").and_then(Value::as_str);
+    let mut refs = Vec::new();
+    if let Some(arr) = args.get("reference_image_indices").and_then(Value::as_array) {
+        for idx_val in arr.iter().take(3) {
+            if let Some(one_based) = idx_val.as_u64().and_then(|n| n.checked_sub(1)) {
+                if let Some(img) = ctx.images.get(one_based as usize) {
+                    refs.push(img);
+                }
+            }
+        }
+    }
+
+    match crate::image_gen::generate_image_url(api_http, ctx.cfg, prompt, aspect_ratio, &refs).await
+    {
+        Ok(out) => {
+            lock_unpoisoned(ctx.generated_images).push(GeneratedImageAttachment {
+                image_url: out.image_url,
+                guard,
+            });
+            let mode_label = if out.input_images > 0 {
+                format!("基于 {} 张参考图改图", out.input_images)
+            } else {
+                "文生图".to_string()
+            };
+            ToolCallOutput::text(
+                call_id,
+                format!(
+                    "（已成功完成{mode_label}，尺寸 {}x{}，耗时 {:.1}s；图片将随你本条回复自动发往 QQ，请用简短自然的一句话交作业即可，严禁输出 Markdown 图片语法或编造链接）",
+                    out.width,
+                    out.height,
+                    out.elapsed_ms as f64 / 1000.0
+                ),
+            )
+        }
+        Err(err) => {
+            let _ = store.refund_image_gen_slot(&guard);
+            ctx.image_gen_used.store(false, Ordering::SeqCst);
+            warn!(error = %err, "generate_image 调用失败，已退还生图配额");
+            ToolCallOutput::text(
+                call_id,
+                format!(
+                    "（生图失败且未扣今日额度：{err}；请坦诚自然告知对方这次没画出来或触发了画面审核，严禁假装已经发图）"
+                ),
+            )
+        }
+    }
+}

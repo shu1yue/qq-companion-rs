@@ -1511,3 +1511,248 @@ async fn test_v450_unified_media_bridge_bili_adaptive_tiers_cache_and_qq_video_t
         );
     }
 }
+
+/// v1.1.21：百炼 Qwen-Image-3.5 文生图/图生图编辑 + 每日上限与冷却 + 失败退额 + GroupRandom 禁止主动生图
+#[tokio::test]
+async fn test_v1121_qwen_image_gen_edit_quota_and_guards() {
+    use std::collections::VecDeque;
+
+    let tmp = TempDir::new().unwrap();
+    let ref_png_url = spawn_mock_png_server("/ref_cat.png").await;
+
+    let img_gen_reqs: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let img_gen_reqs_srv = img_gen_reqs.clone();
+    let fail_next_gen = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let fail_next_gen_srv = fail_next_gen.clone();
+
+    let img_gen_app = Router::new().route(
+        "/api/v1/services/aigc/multimodal-generation/generation",
+        post(move |Json(body): Json<Value>| {
+            let store_reqs = img_gen_reqs_srv.clone();
+            let fail_flag = fail_next_gen_srv.clone();
+            async move {
+                store_reqs.lock().unwrap().push(body);
+                if fail_flag.swap(false, Ordering::SeqCst) {
+                    return (
+                        axum::http::StatusCode::BAD_REQUEST,
+                        Json(json!({ "code": "DataInspectionFailed", "message": "safety blocked" })),
+                    );
+                }
+                (
+                    axum::http::StatusCode::OK,
+                    Json(json!({
+                        "output": {
+                            "choices": [{
+                                "finish_reason": "stop",
+                                "message": {
+                                    "role": "assistant",
+                                    "content": [{
+                                        "type": "image",
+                                        "image": "https://dashscope-oss.example.com/out_1k.png?sig=ok"
+                                    }]
+                                }
+                            }]
+                        },
+                        "usage": {
+                            "output_width": 1280,
+                            "output_height": 720,
+                            "output_image_count": 1
+                        }
+                    })),
+                )
+            }
+        }),
+    );
+    let img_gen_addr = spawn_http_router(img_gen_app).await;
+
+    let scripted_replies: Arc<Mutex<VecDeque<Value>>> = Arc::new(Mutex::new(VecDeque::new()));
+    let scripted_srv = scripted_replies.clone();
+    let dash_app = Router::new().route(
+        "/v1/chat/completions",
+        post(move |Json(_body): Json<Value>| {
+            let q = scripted_srv.clone();
+            async move {
+                let msg = q
+                    .lock()
+                    .unwrap()
+                    .pop_front()
+                    .unwrap_or_else(|| json!({ "role": "assistant", "content": "收到啦" }));
+                Json(json!({
+                    "choices": [{ "message": msg }],
+                    "usage": { "prompt_tokens": 200, "completion_tokens": 30 }
+                }))
+            }
+        }),
+    );
+    let dash_addr = spawn_http_router(dash_app).await;
+    let dash_v1 = format!("http://{dash_addr}/v1");
+
+    let mut cfg = make_test_config(&tmp, dash_v1.clone(), dash_v1);
+    cfg.vcp_private_agent = "qwen4-max".to_string();
+    cfg.vcp_group_agent = "qwen4-max".to_string();
+    cfg.vcp_group_casual_agent = "qwen4-max".to_string();
+    cfg.enable_image = true;
+    cfg.enable_image_gen = true;
+    cfg.image_gen_endpoint = format!(
+        "http://{img_gen_addr}/api/v1/services/aigc/multimodal-generation/generation"
+    );
+    cfg.image_gen_model = "qwen-image-3.5".to_string();
+    cfg.image_gen_daily_limit = 2;
+    cfg.image_gen_cooldown_seconds = 0;
+    cfg.group_daily_limit = 20;
+    cfg.model_call_daily_limit = 20;
+    cfg.group_debounce_ms = 0;
+    cfg.user_cooldown_seconds = 0;
+    cfg.random_reply_rate = 1.0;
+    cfg.random_reply_cooldown_seconds = 0;
+    cfg.enable_dynamic_sleep = false;
+
+    let t0 = chrono::Utc::now().timestamp();
+    let store = Store::open(&cfg.data_dir, cfg.timezone_offset_hours).unwrap();
+    let svc = BridgeService::new(cfg.clone(), store.clone())
+        .unwrap()
+        .with_test_hooks(
+            Arc::new(move || t0),
+            Arc::new(|_| Some(0.01)),
+            Duration::from_secs(2),
+        );
+    let addr = spawn_bridge(svc).await;
+    let mut ws = connect_test_ws(addr, &cfg.onebot_token, 9988).await;
+
+    {
+        let mut q = scripted_replies.lock().unwrap();
+        q.push_back(json!({
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{
+                "id": "call_img_1",
+                "type": "function",
+                "function": {
+                    "name": "generate_image",
+                    "arguments": "{\"prompt\":\"戴墨镜喝奶茶的橘猫\",\"aspect_ratio\":\"16:9\"}"
+                }
+            }]
+        }));
+        q.push_back(json!({ "role": "assistant", "content": "画好啦，墨镜橘猫端上来了" }));
+    }
+    ws.send_event(json!({
+        "post_type": "message", "message_type": "group", "group_id": 70001,
+        "message_id": "v1121_t2i_1", "user_id": 20001, "time": t0,
+        "sender": { "card": "阿甲" },
+        "message": [
+            { "type": "at", "data": { "qq": "10001" } },
+            { "type": "text", "data": { "text": " 帮我画一只戴墨镜喝奶茶的橘猫" } }
+        ]
+    }));
+    let out_txt = ws.recv_outbound().await;
+    let out_img = ws.recv_outbound().await;
+    assert_eq!(out_txt["params"]["message"][0]["type"], "text");
+    assert_eq!(out_img["params"]["message"][0]["type"], "image");
+    assert_eq!(store.metrics_snapshot(t0).unwrap().image_gen_calls, 1);
+
+    {
+        let mut q = scripted_replies.lock().unwrap();
+        q.push_back(json!({
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{
+                "id": "call_img_rand",
+                "type": "function",
+                "function": { "name": "generate_image", "arguments": "{\"prompt\":\"随便画一张\"}" }
+            }]
+        }));
+        q.push_back(json!({ "role": "assistant", "content": "随缘聊聊就不乱画了" }));
+    }
+    ws.send_event(json!({
+        "post_type": "message", "message_type": "group", "group_id": 70001,
+        "message_id": "v1121_rand_block", "user_id": 20002, "time": t0 + 5,
+        "sender": { "card": "阿乙" },
+        "message": "今天天气真适合去公园野餐"
+    }));
+    let _ = ws.recv_outbound().await;
+    assert_eq!(img_gen_reqs.lock().unwrap().len(), 1);
+
+    fail_next_gen.store(true, Ordering::SeqCst);
+    {
+        let mut q = scripted_replies.lock().unwrap();
+        q.push_back(json!({
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{
+                "id": "call_img_fail",
+                "type": "function",
+                "function": { "name": "generate_image", "arguments": "{\"prompt\":\"测试失败退额\"}" }
+            }]
+        }));
+        q.push_back(json!({ "role": "assistant", "content": "这张没过审核没画出来呀" }));
+    }
+    ws.send_event(json!({
+        "post_type": "message", "message_type": "group", "group_id": 70001,
+        "message_id": "v1121_fail_refund", "user_id": 20001, "time": t0 + 10,
+        "sender": { "card": "阿甲" },
+        "message": [
+            { "type": "at", "data": { "qq": "10001" } },
+            { "type": "text", "data": { "text": " 画个奇怪的图" } }
+        ]
+    }));
+    let _ = ws.recv_outbound().await;
+    assert_eq!(store.metrics_snapshot(t0).unwrap().image_gen_calls, 1);
+
+    {
+        let mut q = scripted_replies.lock().unwrap();
+        q.push_back(json!({
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{
+                "id": "call_img_edit",
+                "type": "function",
+                "function": {
+                    "name": "generate_image",
+                    "arguments": "{\"prompt\":\"改成赛博朋克霓虹风格\",\"reference_image_indices\":[1]}"
+                }
+            }]
+        }));
+        q.push_back(json!({ "role": "assistant", "content": "霓虹赛博版改好啦" }));
+    }
+    ws.send_event(json!({
+        "post_type": "message", "message_type": "group", "group_id": 70001,
+        "message_id": "v1121_i2i_edit", "user_id": 20001, "time": t0 + 15,
+        "sender": { "card": "阿甲" },
+        "message": [
+            { "type": "at", "data": { "qq": "10001" } },
+            { "type": "image", "data": { "file": "ref_cat.png", "url": ref_png_url, "sub_type": 0 } },
+            { "type": "text", "data": { "text": " 把这张图改成赛博朋克风" } }
+        ]
+    }));
+    let _ = ws.recv_outbound().await;
+    let edit_img = ws.recv_outbound().await;
+    assert_eq!(edit_img["params"]["message"][0]["type"], "image");
+    assert_eq!(store.metrics_snapshot(t0).unwrap().image_gen_calls, 2);
+
+    let reqs_before_cap = img_gen_reqs.lock().unwrap().len();
+    {
+        let mut q = scripted_replies.lock().unwrap();
+        q.push_back(json!({
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [{
+                "id": "call_img_overcap",
+                "type": "function",
+                "function": { "name": "generate_image", "arguments": "{\"prompt\":\"再来一张\"}" }
+            }]
+        }));
+        q.push_back(json!({ "role": "assistant", "content": "今天画笔额度用满啦，明天再画" }));
+    }
+    ws.send_event(json!({
+        "post_type": "message", "message_type": "group", "group_id": 70001,
+        "message_id": "v1121_overcap", "user_id": 20001, "time": t0 + 20,
+        "sender": { "card": "阿甲" },
+        "message": [
+            { "type": "at", "data": { "qq": "10001" } },
+            { "type": "text", "data": { "text": " 再帮我画一张" } }
+        ]
+    }));
+    let cap_out = ws.recv_outbound().await;
+    assert!(cap_out.to_string().contains("额度用满"));
+    assert_eq!(img_gen_reqs.lock().unwrap().len(), reqs_before_cap);
+}

@@ -5,18 +5,23 @@ use super::protocol::{
 };
 use super::routing::{resolve_chat_route, resolve_max_tool_rounds};
 use super::tools::{
-    apply_round_output_budget, collect_allowlist_urls, ToolCallOutput, ToolExecutionContext,
-    ToolRegistry,
+    append_round_tool_results, apply_round_output_budget, collect_allowlist_urls, ToolCallOutput,
+    ToolExecutionContext, ToolRegistry,
 };
 use super::{SemanticRouteHint, VcpCallError, VcpClient, VcpError};
 use crate::config::CacheMode;
 use crate::media::ResolvedImage;
-use crate::models::{NormalizedMessage, Scene, TriggerKind, VcpResult, VcpUsage};
+use crate::models::{
+    GeneratedImageAttachment, NormalizedMessage, Scene, TriggerKind, VcpResult, VcpUsage,
+};
+use crate::util::lock_unpoisoned;
 use crate::web_search::extract_http_urls_from_text;
 use chrono::Utc;
 use futures_util::future::join_all;
 use serde_json::json;
 use std::collections::HashSet;
+use std::sync::atomic::AtomicBool;
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 const MAX_PARALLEL_TOOLS_PER_ROUND: usize = 2;
@@ -138,7 +143,7 @@ impl VcpClient {
             && (effective_text.contains("[媒体#M")
                 || quoted_message_summary.is_some_and(|q| q.contains("[媒体#M")));
 
-        // GroupRandom 限 1 轮，GroupFollowUp 默认 1 轮（深度思考放行 2 轮），杜绝追聊连环慢账单
+        // GroupRandom 限 1 轮，GroupFollowUp 默认 1 轮（深度思考放行 2 轮），杜绝追聊连环慢工具账单
         let max_rounds = resolve_max_tool_rounds(has_fc_tools, trigger, route.ds_think_budget);
 
         let mut allowed_fetch_urls = build_initial_url_allowlist(
@@ -147,16 +152,16 @@ impl VcpClient {
 
         let started_at = Instant::now();
         let overall_budget = Duration::from_secs(self.cfg.model_timeout_seconds.max(60) + 30);
-        let (raw_text, mut total_usage) = match self
+        let (raw_text, mut total_usage, generated_images) = match self
             .run_completion_loop(
                 &endpoint, &route, &registry, fixed_tool_schemas, &mut messages,
-                &mut allowed_fetch_urls, &scope, trigger, pin_ctx, max_rounds,
-                has_uninspected_media_ref, quoted_message_summary, group_context_block,
-                private_history, images, started_at, overall_budget,
+                &mut allowed_fetch_urls, msg.scene, &msg.sender_id, &scope, trigger, pin_ctx,
+                max_rounds, has_uninspected_media_ref, quoted_message_summary,
+                group_context_block, private_history, images, started_at, overall_budget,
             )
             .await
         {
-            Ok(pair) => pair,
+            Ok(triple) => triple,
             Err(mut call_err) => {
                 if !pre_screen_usage.is_empty() {
                     call_err.partial_usage.add_assign(&pre_screen_usage);
@@ -172,6 +177,7 @@ impl VcpClient {
             raw_text,
             usage: total_usage,
             model: route.target_model,
+            generated_images,
         })
     }
 
@@ -215,6 +221,7 @@ impl VcpClient {
                 raw_text: "<NO_REPLY>".to_string(),
                 usage,
                 model: self.cfg.vcp_vision_agent.clone(),
+                generated_images: Vec::new(),
             })),
             Err(error) => Err(VcpCallError {
                 error,
@@ -290,6 +297,8 @@ impl VcpClient {
         fixed_tool_schemas: Option<Vec<serde_json::Value>>,
         messages: &mut Vec<ChatMessage>,
         allowed_fetch_urls: &mut HashSet<String>,
+        scene: Scene,
+        sender_id: &str,
         scope: &str,
         trigger: TriggerKind,
         pin_ctx: Explicit1hPinCtx,
@@ -301,16 +310,27 @@ impl VcpClient {
         images: &[ResolvedImage],
         started_at: Instant,
         overall_budget: Duration,
-    ) -> Result<(String, VcpUsage), VcpCallError> {
+    ) -> Result<(String, VcpUsage, Vec<GeneratedImageAttachment>), VcpCallError> {
         let has_fc_tools = !registry.is_empty();
         let mut total_usage = VcpUsage::default();
         let mut final_raw_text: Option<String> = None;
         let mut force_no_tools = false;
+        let image_gen_used = AtomicBool::new(false);
+        let generated_images = Mutex::new(Vec::<GeneratedImageAttachment>::new());
         let max_loop_iters = max_rounds + usize::from(has_fc_tools);
+
+        let refund_pending_images = |imgs: &Mutex<Vec<GeneratedImageAttachment>>| {
+            if let Some(store) = self.store.as_ref() {
+                for att in lock_unpoisoned(imgs).drain(..) {
+                    let _ = store.refund_image_gen_slot(&att.guard);
+                }
+            }
+        };
 
         for round in 0..=max_loop_iters {
             let elapsed = started_at.elapsed();
             if elapsed >= overall_budget {
+                refund_pending_images(&generated_images);
                 return Err(VcpCallError {
                     error: VcpError::DeadlineExceeded {
                         elapsed_secs: elapsed.as_secs(),
@@ -353,10 +373,16 @@ impl VcpClient {
                 user: scope,
             };
 
-            let parsed = self
+            let parsed = match self
                 .post_chat_completion(endpoint, route.api_key, &payload, Some(round_timeout), 500)
                 .await
-                .map_err(|error| VcpCallError { error, partial_usage: total_usage.clone() })?;
+            {
+                Ok(p) => p,
+                Err(error) => {
+                    refund_pending_images(&generated_images);
+                    return Err(VcpCallError { error, partial_usage: total_usage });
+                }
+            };
             let round_usage = extract_api_usage(parsed.usage);
             total_usage.add_assign(&round_usage);
             if round == 0 && pin_ctx.active_group && !pin_ctx.has_images {
@@ -368,6 +394,7 @@ impl VcpClient {
             }
 
             let Some(choice_msg) = parsed.choices.into_iter().next().map(|c| c.message) else {
+                refund_pending_images(&generated_images);
                 return Err(VcpCallError { error: VcpError::EmptyChoices, partial_usage: total_usage });
             };
 
@@ -376,9 +403,9 @@ impl VcpClient {
                 messages.push(ChatMessage::assistant_tool_calls(String::new(), tool_calls.clone()));
                 let mut outputs = self
                     .execute_tool_round(
-                        registry, tool_calls, scope, trigger, allowed_fetch_urls,
+                        registry, tool_calls, scene, sender_id, scope, trigger, allowed_fetch_urls,
                         quoted_message_summary, group_context_block, private_history, images,
-                        started_at, overall_budget,
+                        &image_gen_used, &generated_images, started_at, overall_budget,
                     )
                     .await;
                 apply_round_output_budget(&mut outputs);
@@ -397,8 +424,6 @@ impl VcpClient {
                 final_raw_text = Some(txt);
                 break;
             }
-            // 最后收尾轮优先保持 tool_choice="auto" 以 100% 复用上轮 KV Prefix Cache；
-            // 仅在极少数模型无视硬提示继续返回空正文 + tool_calls 时，不执行超额工具，退回 1 次 tool_choice="none" 强制收尾。
             if has_fc_tools && !tool_calls.is_empty() && !force_no_tools {
                 force_no_tools = true;
                 continue;
@@ -407,9 +432,11 @@ impl VcpClient {
         }
 
         let Some(raw_text) = final_raw_text else {
+            refund_pending_images(&generated_images);
             return Err(VcpCallError { error: VcpError::EmptyChoices, partial_usage: total_usage });
         };
-        Ok((raw_text, total_usage))
+        let out_imgs = std::mem::take(&mut *lock_unpoisoned(&generated_images));
+        Ok((raw_text, total_usage, out_imgs))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -417,6 +444,8 @@ impl VcpClient {
         &self,
         registry: &ToolRegistry,
         tool_calls: Vec<AssistantToolCall>,
+        scene: Scene,
+        sender_id: &str,
         scope: &str,
         trigger: TriggerKind,
         allowed_fetch_urls: &HashSet<String>,
@@ -424,6 +453,8 @@ impl VcpClient {
         group_context_block: Option<&str>,
         private_history: &[(String, String)],
         images: &[ResolvedImage],
+        image_gen_used: &AtomicBool,
+        generated_images: &Mutex<Vec<GeneratedImageAttachment>>,
         started_at: Instant,
         overall_budget: Duration,
     ) -> Vec<ToolCallOutput> {
@@ -432,24 +463,24 @@ impl VcpClient {
         if remaining <= Duration::from_secs(2) {
             return tool_calls
                 .into_iter()
-                .map(|tc| ToolCallOutput {
-                    call_id: tc.id,
-                    content: "（本轮总体耗时已接近上限，未继续等待外部工具，请直接结合已有信息简洁作答）"
-                        .to_string(),
-                    discovered_urls: Vec::new(),
-                    relay_usage: VcpUsage::default(),
-                })
+                .map(|tc| ToolCallOutput::text(
+                    tc.id,
+                    "（本轮总体耗时已接近上限，未继续等待外部工具，请直接结合已有信息简洁作答）",
+                ))
                 .collect();
         }
-        // 给尾轮模型汇总答案预留 5 秒余量，防止慢工具在总体预算所剩无几时拖死会话锁
         let tool_timeout = remaining
             .saturating_sub(Duration::from_secs(5))
             .max(Duration::from_millis(250));
         let exec_ctx = ToolExecutionContext {
+            cfg: &self.cfg,
+            api_http: Some(&self.http),
             web_search: self.web_search.as_ref(),
             video_relay: self.video_relay.as_ref(),
             store: self.store.as_ref(),
             ws_hub: self.ws_hub.as_ref(),
+            scene,
+            sender_id,
             scope,
             trigger,
             now_ts,
@@ -458,18 +489,17 @@ impl VcpClient {
             group_context_block,
             private_history,
             images,
+            image_gen_used,
+            generated_images,
         };
         let futs = tool_calls.into_iter().enumerate().map(|(idx, tc)| {
             let ctx = &exec_ctx;
             async move {
                 if idx >= MAX_PARALLEL_TOOLS_PER_ROUND {
-                    return ToolCallOutput {
-                        call_id: tc.id,
-                        content: "（已达到单轮并行工具调用上限，请优先结合前两条结果作答）"
-                            .to_string(),
-                        discovered_urls: Vec::new(),
-                        relay_usage: VcpUsage::default(),
-                    };
+                    return ToolCallOutput::text(
+                        tc.id,
+                        "（已达到单轮并行工具调用上限，请优先结合前两条结果作答）",
+                    );
                 }
                 let call_id = tc.id.clone();
                 match tokio::time::timeout(
@@ -479,13 +509,10 @@ impl VcpClient {
                 .await
                 {
                     Ok(out) => out,
-                    Err(_) => ToolCallOutput {
+                    Err(_) => ToolCallOutput::text(
                         call_id,
-                        content: "（该外部工具执行超时已中断等待，请直接基于已获取结果或现有信息作答，严禁编造未查到的内容）"
-                            .to_string(),
-                        discovered_urls: Vec::new(),
-                        relay_usage: VcpUsage::default(),
-                    },
+                        "（该外部工具执行超时已中断等待，请直接基于已获取结果或现有信息作答，严禁编造未查到的内容）",
+                    ),
                 }
             }
         });
@@ -514,7 +541,7 @@ fn build_round_tool_controls(
         && registry.has_web_search()
         && route.ds_forced_search
         && !has_uninspected_media_ref
-        && !(has_images && registry.has_reverse_image_search())
+        && !(has_images && (registry.has_reverse_image_search() || registry.has_image_gen()))
     {
         Some(json!({
             "type": "function",
@@ -524,8 +551,6 @@ fn build_round_tool_controls(
         Some(json!("auto"))
     };
 
-    // 仅在首轮且未配置外置 Serper/Tavily 时启用百炼内置搜索兜底，
-    // 防止多轮 tool loop 反复触发内置搜索重复计费。
     let use_builtin_ds_search = round == 0
         && route.is_dashscope
         && route.ds_enable_web
@@ -566,31 +591,4 @@ fn build_initial_url_allowlist(
         collect_allowlist_urls(&mut allowed, &extract_http_urls_from_text(hist_content));
     }
     allowed
-}
-
-fn append_round_tool_results(
-    messages: &mut Vec<ChatMessage>,
-    allowed_fetch_urls: &mut HashSet<String>,
-    total_usage: &mut VcpUsage,
-    outputs: Vec<ToolCallOutput>,
-    is_last_tool_round: bool,
-    cache_last_tool_5m: bool,
-) {
-    let last_idx = outputs.len().saturating_sub(1);
-    for (idx, mut out) in outputs.into_iter().enumerate() {
-        if !out.relay_usage.is_empty() {
-            total_usage.add_assign(&out.relay_usage);
-        }
-        collect_allowlist_urls(allowed_fetch_urls, &out.discovered_urls);
-        if is_last_tool_round && idx == last_idx {
-            out.content.push_str(
-                "\n\n【系统硬性提示：本轮工具调用额度已全部用完，接下来将关闭所有搜索、查梗、读网页与点播工具。请立即整合上方已查到的全部线索直接给出完整、利落的最终答复；严禁输出“再确认下/稍等我继续查/我去核对一下”等未完成过渡语！】",
-            );
-        }
-        if cache_last_tool_5m && idx == last_idx {
-            messages.push(ChatMessage::tool_result_cached_5m(out.call_id, out.content));
-        } else {
-            messages.push(ChatMessage::tool_result(out.call_id, out.content));
-        }
-    }
 }

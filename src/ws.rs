@@ -274,6 +274,38 @@ impl WsHub {
         Ok(ack.message_id)
     }
 
+    pub async fn send_image_message(
+        &self,
+        scene: Scene,
+        target_id: &str,
+        file_uri: &str,
+        ack_timeout: Duration,
+    ) -> Result<Option<String>, WsDispatchError> {
+        let id_val = parse_numeric_or_str(target_id);
+        let (action, params) = match scene {
+            Scene::Private => (
+                "send_private_msg",
+                json!({
+                    "user_id": id_val,
+                    "message": [
+                        { "type": "image", "data": { "file": file_uri } }
+                    ]
+                }),
+            ),
+            Scene::Group => (
+                "send_group_msg",
+                json!({
+                    "group_id": id_val,
+                    "message": [
+                        { "type": "image", "data": { "file": file_uri } }
+                    ]
+                }),
+            ),
+        };
+        let ack = self.call_action(action, params, ack_timeout).await?;
+        Ok(ack.message_id)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub async fn send_forward_message(
         &self,

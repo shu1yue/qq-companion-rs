@@ -141,6 +141,10 @@ impl GroupContextBuffer {
         }
         let mut guard = lock_unpoisoned(&self.followup);
         let st = guard.entry(group_id.to_string()).or_default();
+        // 原 1v1 搭话对象一旦显式转向 `@他人/@同行Bot`，立刻结束旧保温追问窗防误揽新话题
+        if st.last_partner_id == sender_id {
+            st.active_until_ts = 0;
+        }
         st.sender_at_other_ts
             .retain(|_, &mut ts| now_ts.saturating_sub(ts) <= 600);
         let entry = st

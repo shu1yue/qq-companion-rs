@@ -225,6 +225,11 @@ impl VcpClient {
             .await
     }
 
+    /// 当 NapCat 直接拉取远端生成图片 URL 失败时，安全下载并转为 `base64://...` 兜底发送
+    pub async fn download_generated_image_base64(&self, image_url: &str) -> Result<String, VcpError> {
+        crate::image_gen::download_image_as_base64_uri(&self.audio_http, image_url).await
+    }
+
     async fn post_chat_completion(
         &self,
         endpoint: &str,

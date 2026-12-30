@@ -3861,6 +3861,83 @@ async fn test_v1120_peer_yield_blocks_implicit_mention_and_slow_video_quote() {
     assert!(segs[1]["data"]["text"].as_str().unwrap_or("").contains("敲代码"));
 }
 
+/// v1.1.21 回归验收：
+/// 1) 非直呼隐式语义触发的 `GroupFollowUp` 在慢生成期间若同行 Bot 已先答，发送前静默弃发防撞车；
+/// 2) 1v1 保温追问窗对象显式 `@同行Bot` 时立即关闭旧保温窗。
+#[tokio::test]
+async fn test_v1121_implicit_followup_presend_peer_yield_and_partner_at_other_closes_window() {
+    let tmp = TempDir::new().unwrap();
+    let jev_url = common::spawn_static_jev_systemone(0.68, 0.10, 0.05, 0.50).await;
+
+    let grp_app = Router::new().route(
+        "/v1/chat/completions",
+        post(|| async {
+            tokio::time::sleep(Duration::from_millis(240)).await;
+            Json(json!({
+                "choices": [{ "message": { "role": "assistant", "content": "工藤确实比黑田小一届" } }],
+                "usage": { "prompt_tokens": 200, "completion_tokens": 20 }
+            }))
+        }),
+    );
+    let grp_addr = spawn_http_router(grp_app).await;
+    let grp_url = format!("http://{grp_addr}/v1");
+
+    let mut cfg = make_test_config(&tmp, grp_url.clone(), grp_url);
+    cfg.jev_endpoint = jev_url;
+    cfg.jev_api_key = "sk-test-jev".to_string();
+    cfg.peer_bot_qq.insert("77777".to_string());
+    cfg.group_debounce_ms = 0;
+    cfg.user_cooldown_seconds = 0;
+    cfg.group_followup_window_seconds = 60;
+    cfg.enable_dynamic_sleep = false;
+
+    let fake_now = Arc::new(AtomicI64::new(1_798_650_000));
+    let clock = fake_now.clone();
+    let store = Store::open(&cfg.data_dir, cfg.timezone_offset_hours).unwrap();
+    let svc = BridgeService::new(cfg.clone(), store.clone())
+        .unwrap()
+        .with_test_hooks(
+            Arc::new(move || clock.load(Ordering::SeqCst)),
+            Arc::new(|_| Some(0.01)),
+            Duration::from_secs(2),
+        );
+    let addr = spawn_bridge(svc).await;
+    let ws = connect_test_ws(addr, &cfg.onebot_token, 9629).await;
+
+    let t0 = fake_now.load(Ordering::SeqCst);
+    ws.send_event(json!({
+        "post_type": "message", "message_type": "group", "group_id": 70001,
+        "message_id": "v1121_hakone_q", "user_id": 20001, "time": t0,
+        "sender": { "card": "阿甲" },
+        "message": "草，原来工藤比黑田还小吗，我看黑田老逮捕他"
+    }));
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    fake_now.store(t0 + 2, Ordering::SeqCst);
+    ws.send_event(json!({
+        "post_type": "message", "message_type": "group", "group_id": 70001,
+        "message_id": "v1121_peer_ans", "user_id": 77777, "time": t0 + 2,
+        "sender": { "card": "同行猫" },
+        "message": "刚好小一届，去年大三被大四的黑田在最后反超了"
+    }));
+    tokio::time::sleep(Duration::from_millis(320)).await;
+    assert_eq!(
+        store.get_ledger_state("group:70001:msg:v1121_hakone_q").unwrap(),
+        Some((
+            "no_reply".to_string(),
+            Some("peer_bot_already_replied_presend_dropped".to_string())
+        ))
+    );
+
+    let buf = qq_companion_rs::buffer::GroupContextBuffer::new(30, 120, 8, "猫猫");
+    buf.record_bot_reply(
+        "70001", "20001", &["b1".to_string()], t0 + 10, 60, 3, 45,
+        qq_companion_rs::models::TriggerKind::GroupMention, true, false,
+    );
+    assert!(buf.is_followup_window_valid_for_sender("70001", "20001", t0 + 12, 3));
+    buf.mark_sender_at_other("70001", "20001", t0 + 15);
+    assert!(!buf.is_followup_window_valid_for_sender("70001", "20001", t0 + 16, 3));
+}
+
 
 
 

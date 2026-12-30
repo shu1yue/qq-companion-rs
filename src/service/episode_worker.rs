@@ -110,9 +110,16 @@ impl BridgeService {
                     continue;
                 }
 
+                let prev_ep_kw = svc.store.latest_episode_keywords(&scope);
                 match svc
                     .vcp
-                    .fold_overflow_episode(batch.scene, &scope, &bot_name, &batch.transcript)
+                    .fold_overflow_episode(
+                        batch.scene,
+                        &scope,
+                        &bot_name,
+                        &batch.transcript,
+                        prev_ep_kw.as_deref(),
+                    )
                     .await
                 {
                     Ok((folded, usage)) => {
@@ -497,12 +504,16 @@ pub(super) fn sanitize_episode_keywords(
     let mut deduped: Vec<String> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
     for tok in split_alias_tokens(raw) {
-        let low = tok.to_ascii_lowercase();
-        let is_ops_noise = EPISODE_OPS_NOISE_KEYWORDS.iter().any(|k| low.contains(k));
-        if banned.contains(&low) || is_ops_noise || !seen.insert(low) {
+        let cleaned_tok = strip_peer_ai_keyword_prefix(tok);
+        if cleaned_tok.is_empty() {
             continue;
         }
-        deduped.push(tok.to_string());
+        let low = cleaned_tok.to_ascii_lowercase();
+        let is_ops_noise = EPISODE_OPS_NOISE_KEYWORDS.iter().any(|k| low.contains(k));
+        if low == "同行ai" || banned.contains(&low) || is_ops_noise || !seen.insert(low) {
+            continue;
+        }
+        deduped.push(cleaned_tok.to_string());
     }
     let substantive: Vec<String> = deduped
         .iter()
@@ -516,6 +527,16 @@ pub(super) fn sanitize_episode_keywords(
     };
     out.truncate(MAX_EPISODE_KEYWORDS);
     out.join(",")
+}
+
+fn strip_peer_ai_keyword_prefix(tok: &str) -> &str {
+    let trimmed = tok.trim();
+    for prefix in ["同行AI", "同行ai", "同行Ai", "同行aI"] {
+        if let Some(rest) = trimmed.strip_prefix(prefix) {
+            return rest.trim();
+        }
+    }
+    trimmed
 }
 
 /// 阶段胶囊关键词防“人名挤占”：
@@ -562,8 +583,21 @@ fn should_defer_rapid_group_fold(
 
 #[cfg(test)]
 mod tests {
-    use super::{cap_episode_person_keywords, should_defer_rapid_group_fold};
+    use super::{
+        cap_episode_person_keywords, sanitize_episode_keywords, should_defer_rapid_group_fold,
+    };
     use std::collections::HashSet;
+
+    #[test]
+    fn sanitize_episode_keywords_strips_peer_ai_prefix_before_ban_check() {
+        let out = sanitize_episode_keywords(
+            "雨爱二创,同行AI同行甲,同行AIgrok,同行AI,蓝原",
+            "小星",
+            &["星宝".to_string()],
+            &["同行甲".to_string(), "grok".to_string()],
+        );
+        assert_eq!(out, "雨爱二创,蓝原");
+    }
 
     #[test]
     fn rapid_group_fold_defers_short_burst_and_releases_on_span_idle_or_cap() {

@@ -52,7 +52,7 @@ fn build_user_content(
                 })
                 .collect();
             txt.push_str(&format!(
-                "\n【本轮附带 {} 张图片（按顺序对应 reverse_image_search 的 image_index）：{}】",
+                "\n【本轮附带 {} 张图片（按顺序对应搜图/改图工具的 1-based 序号）：{}】",
                 images.len(),
                 labels.join("；")
             ));

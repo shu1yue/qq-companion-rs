@@ -1,6 +1,7 @@
 pub mod buffer;
 pub mod config;
 pub mod formatter;
+pub mod image_gen;
 pub mod jev;
 pub mod media;
 pub mod models;

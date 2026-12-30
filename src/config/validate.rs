@@ -61,6 +61,16 @@ impl BridgeConfig {
         validate_optional_http_url("TAVILY_ENDPOINT", &self.tavily_endpoint)?;
         validate_optional_http_url("TAVILY_EXTRACT_ENDPOINT", &self.tavily_extract_endpoint)?;
         validate_optional_http_url("DASHSCOPE_UPLOADS_ENDPOINT", &self.dashscope_uploads_endpoint)?;
+        validate_optional_http_url("IMAGE_GEN_ENDPOINT", &self.image_gen_endpoint)?;
+        if self.enable_image_gen {
+            validate_http_url("IMAGE_GEN_ENDPOINT", &self.image_gen_endpoint)?;
+            if self.image_gen_model.trim().is_empty() {
+                return Err(ConfigError::InvalidValue {
+                    key: "IMAGE_GEN_MODEL",
+                    reason: "开启 ENABLE_IMAGE_GEN 时必须填写有效的生图模型名".to_string(),
+                });
+            }
+        }
         if self.enable_tts {
             validate_http_url("TTS_ENDPOINT", &self.tts_endpoint)?;
             let vid = self.tts_voice_id.trim();
@@ -125,6 +135,7 @@ impl BridgeConfig {
             || self.user_cooldown_seconds < 0
             || self.private_cooldown_seconds < 0
             || self.random_reply_cooldown_seconds < 0
+            || self.image_gen_cooldown_seconds < 0
             || self.message_ttl_seconds < 0
             || self.light_sleep_min_secs < 0
             || self.light_sleep_max_secs < self.light_sleep_min_secs

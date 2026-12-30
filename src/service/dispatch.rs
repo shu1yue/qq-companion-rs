@@ -2,8 +2,9 @@ use super::heuristics::{build_forward_nodes, is_text_suitable_for_tts};
 use super::BridgeService;
 use crate::buffer::{BufferedGroupEntry, WindowTrimEvent};
 use crate::formatter::strip_tts_expression_tags;
-use crate::models::{NormalizedMessage, Scene, TriggerKind};
+use crate::models::{GeneratedImageAttachment, NormalizedMessage, Scene, TriggerKind};
 use crate::util::truncate_chars;
+use crate::ws::WsDispatchError;
 use std::time::Duration;
 use tracing::{error, info, warn};
 
@@ -67,6 +68,79 @@ impl BridgeService {
         (newer >= 1).then_some(rid)
     }
 
+    pub(super) fn refund_generated_images(&self, images: &[GeneratedImageAttachment]) {
+        for img in images {
+            let _ = self.store.refund_image_gen_slot(&img.guard);
+        }
+    }
+
+    async fn dispatch_generated_images(
+        &self,
+        msg: &NormalizedMessage,
+        images: &[GeneratedImageAttachment],
+        now_ts: i64,
+        sent_message_ids: &mut Vec<String>,
+    ) {
+        for (idx, img) in images.iter().enumerate() {
+            if self.is_group_sleeping_now(msg.group_id.as_deref()) {
+                let _ = self.store.refund_image_gen_slot(&img.guard);
+                continue;
+            }
+            let send_res = match self
+                .ws_hub
+                .send_image_message(msg.scene, msg.target_id(), &img.image_url, self.ws_ack_timeout)
+                .await
+            {
+                Ok(mid) => Ok(mid),
+                Err(WsDispatchError::OneBotRejected { .. }) => {
+                    warn!(
+                        msg_id = %msg.platform_message_id,
+                        "NapCat 直拉生成图 URL 被拒，自动下载转 base64 兜底重发"
+                    );
+                    match self.vcp.download_generated_image_base64(&img.image_url).await {
+                        Ok(b64_uri) => {
+                            self.ws_hub
+                                .send_image_message(
+                                    msg.scene,
+                                    msg.target_id(),
+                                    &b64_uri,
+                                    self.ws_ack_timeout,
+                                )
+                                .await
+                        }
+                        Err(dl_err) => {
+                            warn!(error = %dl_err, "下载生成图转 base64 兜底失败");
+                            Err(WsDispatchError::OneBotRejected {
+                                status: "download_fallback_failed".to_string(),
+                                retcode: -1,
+                            })
+                        }
+                    }
+                }
+                Err(other) => Err(other),
+            };
+            match send_res {
+                Ok(maybe_msg_id) => {
+                    let bot_msg_id = maybe_msg_id
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| format!("bot-img-{now_ts}-{}", idx + 1));
+                    sent_message_ids.push(bot_msg_id.clone());
+                    if let Some(gid) = msg.group_id.as_deref() {
+                        self.record_bot_outbound(gid, &bot_msg_id, "[生成图片]", now_ts);
+                    }
+                }
+                Err(err) => {
+                    let _ = self.store.refund_image_gen_slot(&img.guard);
+                    warn!(
+                        msg_id = %msg.platform_message_id,
+                        error = %err,
+                        "发送生成的 QQ 图片失败，已自动退还当日生图配额"
+                    );
+                }
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn dispatch_segments(
         &self,
@@ -77,10 +151,12 @@ impl BridgeService {
         segments: &[String],
         voice_plan: Option<VoiceDispatchPlan>,
         reply_to_msg_id: Option<&str>,
+        generated_images: &[GeneratedImageAttachment],
         day_ts: i64,
         now_ts: i64,
     ) -> DispatchOutcome {
         if self.abort_pre_send_if_sleeping(msg, now_ts, true) {
+            self.refund_generated_images(generated_images);
             return DispatchOutcome::AbortedPreSendSleep;
         }
 
@@ -113,6 +189,7 @@ impl BridgeService {
         if !sent_as_forward && !sent_as_voice {
             // TTS 合成期间若主人下发深睡，不可再回落发文字，必须按发送前深睡中止退额
             if self.abort_pre_send_if_sleeping(msg, now_ts, false) {
+                self.refund_generated_images(generated_images);
                 return DispatchOutcome::AbortedPreSendSleep;
             }
             let inter_seg_delay = (msg.scene == Scene::Group && self.cfg.group_debounce_ms > 0)
@@ -164,52 +241,38 @@ impl BridgeService {
                             "通过 NapCat 发送 QQ 消息失败（已仅保留尚未发出的剩余分段缓存，防重发时重复发第 1 段）"
                         );
                         if sent_count > 0 {
-                            if let (Some(gid), Some(trig)) = (msg.group_id.as_deref(), trigger) {
-                                self.buffer.record_bot_reply(
-                                    gid,
-                                    &msg.sender_id,
-                                    &sent_message_ids,
-                                    now_ts,
-                                    self.cfg.group_followup_window_seconds,
-                                    self.cfg.group_followup_max_turns,
-                                    self.cfg.group_burst_cooldown_seconds,
-                                    trig,
-                                    false,
-                                    in_existing_followup,
-                                );
-                            }
+                            self.record_group_reply_window(
+                                msg, trigger, &sent_message_ids, false, in_existing_followup, now_ts,
+                            );
                         }
-                        let remaining = &segments[idx..];
                         let _ = self.store.update_cached_reply_segments(
-                            &msg.dedup_key,
-                            remaining,
-                            now_ts,
+                            &msg.dedup_key, &segments[idx..], now_ts,
                         );
                         let _ = self.store.mark_pre_model_failed(
-                            &msg.dedup_key,
-                            "ws_send_failed",
-                            now_ts,
+                            &msg.dedup_key, "ws_send_failed", now_ts,
                         );
+                        self.refund_generated_images(generated_images);
                         return DispatchOutcome::WsFailed { sent_count };
                     }
                 }
             }
         }
 
-        if let (Some(gid), Some(trig)) = (msg.group_id.as_deref(), trigger) {
-            self.buffer.record_bot_reply(
-                gid,
-                &msg.sender_id,
-                &sent_message_ids,
-                now_ts,
-                self.cfg.group_followup_window_seconds,
-                self.cfg.group_followup_max_turns,
-                self.cfg.group_burst_cooldown_seconds,
-                trig,
-                allow_open_followup && !interrupted_by_sleep,
-                in_existing_followup,
-            );
+        if !generated_images.is_empty() && !interrupted_by_sleep {
+            self.dispatch_generated_images(msg, generated_images, now_ts, &mut sent_message_ids)
+                .await;
+        } else if !generated_images.is_empty() {
+            self.refund_generated_images(generated_images);
         }
+
+        self.record_group_reply_window(
+            msg,
+            trigger,
+            &sent_message_ids,
+            allow_open_followup && !interrupted_by_sleep,
+            in_existing_followup,
+            now_ts,
+        );
 
         let _ = self
             .store
@@ -218,6 +281,31 @@ impl BridgeService {
             DispatchOutcome::SentInterruptedBySleep
         } else {
             DispatchOutcome::Sent
+        }
+    }
+
+    fn record_group_reply_window(
+        &self,
+        msg: &NormalizedMessage,
+        trigger: Option<TriggerKind>,
+        sent_message_ids: &[String],
+        open_followup: bool,
+        in_existing_followup: bool,
+        now_ts: i64,
+    ) {
+        if let (Some(gid), Some(trig)) = (msg.group_id.as_deref(), trigger) {
+            self.buffer.record_bot_reply(
+                gid,
+                &msg.sender_id,
+                sent_message_ids,
+                now_ts,
+                self.cfg.group_followup_window_seconds,
+                self.cfg.group_followup_max_turns,
+                self.cfg.group_burst_cooldown_seconds,
+                trig,
+                open_followup,
+                in_existing_followup,
+            );
         }
     }
 

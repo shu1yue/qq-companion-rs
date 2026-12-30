@@ -1,5 +1,6 @@
 mod episodes;
 mod history;
+mod image_gen;
 mod ledger;
 mod memory;
 mod memory_match;
@@ -14,6 +15,7 @@ pub use episodes::MemoryEpisodeRecord;
 pub use history::{
     BotSelfMessage, ContextWindowState, PersistedGroupMessage, PersistedPrivateTurn,
 };
+pub use image_gen::{ImageGenReserveGuard, ImageGenReserveOutcome};
 pub use ledger::{EventRegistration, ExistingLedgerRecord};
 pub use memory::{
     MemoryDistillState, MemoryNoteRecord, MemoryProfileRecord, RecalledMemorySplit,

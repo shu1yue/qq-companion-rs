@@ -119,15 +119,19 @@ impl BridgeService {
         &self,
         msg: &NormalizedMessage,
         trigger: TriggerKind,
-        is_peer_bot: bool,
-        coalesced_msg_ids: &[String],
+        batch: &DispatchedBatch,
         vcp_ok: &VcpResult,
         quota_guard: &ReservedQuotaGuard,
         reserve_ts: i64,
         done_ts: i64,
         elapsed_ms: u64,
     ) -> bool {
-        if trigger == TriggerKind::GroupRandom {
+        let is_ambient_implicit_followup = trigger == TriggerKind::GroupFollowUp
+            && !batch.followup_was_active
+            && !msg.name_matched
+            && !batch.is_reply_to_bot
+            && !msg.mention_bot;
+        if trigger == TriggerKind::GroupRandom || is_ambient_implicit_followup {
             if let Some(gid) = msg.group_id.as_deref() {
                 if self
                     .buffer
@@ -136,61 +140,53 @@ impl BridgeService {
                     info!(
                         msg_id = %msg.platform_message_id,
                         sender_id = %msg.sender_id,
+                        trigger = trigger.as_str(),
                         elapsed_ms = elapsed_ms,
-                        "主动冒泡生成期间同发信人紧接发出 @他人/同行Bot 追问，发送前静默弃发防抢答"
+                        "未直呼回复生成期间同发信人紧接发出 @他人/同行Bot 追问，发送前静默弃发防抢答"
                     );
+                    self.refund_generated_images(&vcp_ok.generated_images);
                     self.mark_batch_no_reply(
-                        msg,
-                        trigger,
-                        &vcp_ok.usage,
-                        quota_guard,
-                        "sender_at_other_presend_dropped",
-                        done_ts,
+                        msg, trigger, &vcp_ok.usage, quota_guard, "sender_at_other_presend_dropped", done_ts,
                     );
                     return true;
                 }
-                if !is_peer_bot
+                if !batch.is_peer_bot
                     && self.buffer.has_peer_bot_reply_since(
                         gid,
                         msg.timestamp,
                         &self.cfg.peer_bot_qq,
-                        coalesced_msg_ids,
+                        &batch.coalesced_msg_ids,
                     )
                 {
                     info!(
                         msg_id = %msg.platform_message_id,
+                        trigger = trigger.as_str(),
                         elapsed_ms = elapsed_ms,
-                        "主动冒泡生成期间同行 Bot 已先回复该话题，发送前静默弃发防重复科普"
+                        "未直呼回复生成期间同行 Bot 已先回复该话题，发送前静默弃发防重复科普"
                     );
+                    self.refund_generated_images(&vcp_ok.generated_images);
                     self.mark_batch_no_reply(
-                        msg,
-                        trigger,
-                        &vcp_ok.usage,
-                        quota_guard,
-                        "peer_bot_already_replied_presend_dropped",
-                        done_ts,
+                        msg, trigger, &vcp_ok.usage, quota_guard, "peer_bot_already_replied_presend_dropped", done_ts,
                     );
                     return true;
                 }
-                let newer_count =
-                    self.buffer
-                        .count_messages_since(gid, reserve_ts, coalesced_msg_ids);
-                if newer_count >= 7 || (elapsed_ms >= 40_000 && newer_count >= 3) {
-                    info!(
-                        msg_id = %msg.platform_message_id,
-                        elapsed_ms = elapsed_ms,
-                        newer_msgs = newer_count,
-                        "主动冒泡回复生成期间群聊已刷过新话题，触发保鲜锁放弃发送"
-                    );
-                    self.mark_batch_no_reply(
-                        msg,
-                        trigger,
-                        &vcp_ok.usage,
-                        quota_guard,
-                        "stale_random_reply_dropped",
-                        done_ts,
-                    );
-                    return true;
+                if trigger == TriggerKind::GroupRandom {
+                    let newer_count =
+                        self.buffer
+                            .count_messages_since(gid, reserve_ts, &batch.coalesced_msg_ids);
+                    if newer_count >= 7 || (elapsed_ms >= 40_000 && newer_count >= 3) {
+                        info!(
+                            msg_id = %msg.platform_message_id,
+                            elapsed_ms = elapsed_ms,
+                            newer_msgs = newer_count,
+                            "主动冒泡回复生成期间群聊已刷过新话题，触发保鲜锁放弃发送"
+                        );
+                        self.refund_generated_images(&vcp_ok.generated_images);
+                        self.mark_batch_no_reply(
+                            msg, trigger, &vcp_ok.usage, quota_guard, "stale_random_reply_dropped", done_ts,
+                        );
+                        return true;
+                    }
                 }
             }
         }
@@ -349,6 +345,7 @@ impl BridgeService {
         if let Some(gid) = msg.group_id.as_deref() {
             self.buffer.record_followup_silent(gid);
         }
+        self.refund_generated_images(&vcp_ok.generated_images);
         if is_warn {
             warn!(
                 msg_id = %msg.platform_message_id,
@@ -444,6 +441,7 @@ impl BridgeService {
                 &segments,
                 voice_plan,
                 reply_to_msg_id,
+                &vcp_ok.generated_images,
                 quota_guard.reserve_ts,
                 done_ts,
             )
