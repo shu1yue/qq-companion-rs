@@ -1755,4 +1755,49 @@ async fn test_v1121_qwen_image_gen_edit_quota_and_guards() {
     let cap_out = ws.recv_outbound().await;
     assert!(cap_out.to_string().contains("额度用满"));
     assert_eq!(img_gen_reqs.lock().unwrap().len(), reqs_before_cap);
+
+    // 主人（owner_qq=88888）无 CD、无张数限制，且不挤占非主人额度
+    {
+        let mut q = scripted_replies.lock().unwrap();
+        q.push_back(json!({
+            "role": "assistant", "content": "",
+            "tool_calls": [{ "id": "call_owner_1", "type": "function", "function": { "name": "generate_image", "arguments": "{\"prompt\":\"主人特权第一张\"}" } }]
+        }));
+        q.push_back(json!({ "role": "assistant", "content": "主人的第一张画好啦" }));
+        q.push_back(json!({
+            "role": "assistant", "content": "",
+            "tool_calls": [{ "id": "call_owner_2", "type": "function", "function": { "name": "generate_image", "arguments": "{\"prompt\":\"主人特权第二张\"}" } }]
+        }));
+        q.push_back(json!({ "role": "assistant", "content": "主人的第二张也画好啦" }));
+    }
+    for (idx, mid) in ["v1122_owner_1", "v1122_owner_2"].into_iter().enumerate() {
+        ws.send_event(json!({
+            "post_type": "message", "message_type": "group", "group_id": 70001,
+            "message_id": mid, "user_id": 88888, "time": t0 + 25 + idx as i64,
+            "sender": { "card": "主人" },
+            "message": [
+                { "type": "at", "data": { "qq": "10001" } },
+                { "type": "text", "data": { "text": " 帮我画张图" } }
+            ]
+        }));
+        let _ = ws.recv_outbound().await;
+        let owner_img = ws.recv_outbound().await;
+        assert_eq!(owner_img["params"]["message"][0]["type"], "image");
+    }
+    assert_eq!(img_gen_reqs.lock().unwrap().len(), reqs_before_cap + 2);
+    assert_eq!(store.metrics_snapshot(t0).unwrap().image_gen_calls, 4);
+
+    let tmp_s = TempDir::new().unwrap();
+    let st = Store::open(tmp_s.path(), 8).unwrap();
+    for i in 0..3 {
+        let r = st.try_reserve_image_gen_slot("group_70001", "88888", true, 1, 180, t0 + i).unwrap();
+        assert!(matches!(r, qq_companion_rs::store::ImageGenReserveOutcome::Reserved(_)));
+    }
+    let r_u1 = st.try_reserve_image_gen_slot("group_70001", "20001", false, 2, 180, t0 + 10).unwrap();
+    assert!(matches!(r_u1, qq_companion_rs::store::ImageGenReserveOutcome::Reserved(_)));
+    let r_cd = st.try_reserve_image_gen_slot("group_70001", "20001", false, 2, 180, t0 + 20).unwrap();
+    assert_eq!(
+        r_cd,
+        qq_companion_rs::store::ImageGenReserveOutcome::CooldownActive { remaining_secs: 170 }
+    );
 }

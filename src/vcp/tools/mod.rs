@@ -5,7 +5,7 @@ mod web;
 
 use crate::config::BridgeConfig;
 use crate::media::ResolvedImage;
-use crate::models::{GeneratedImageAttachment, Scene, TriggerKind, VcpUsage};
+use crate::models::{GeneratedImageAttachment, TriggerKind, VcpUsage};
 use crate::net::SafeHttpClient;
 use crate::store::Store;
 use crate::util::truncate_chars;
@@ -46,7 +46,6 @@ pub(super) struct ToolExecutionContext<'a> {
     pub(super) video_relay: Option<&'a VideoRelayClient>,
     pub(super) store: Option<&'a Store>,
     pub(super) ws_hub: Option<&'a WsHub>,
-    pub(super) scene: Scene,
     pub(super) sender_id: &'a str,
     pub(super) scope: &'a str,
     pub(super) trigger: TriggerKind,

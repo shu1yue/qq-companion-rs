@@ -5,9 +5,10 @@ use rusqlite::{params, OptionalExtension, TransactionBehavior};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImageGenReserveGuard {
-    pub cooldown_key: String,
+    pub cooldown_key: Option<String>,
     pub reserve_ts: i64,
     pub prev_cooldown_ts: Option<i64>,
+    pub counted_public_quota: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -18,42 +19,56 @@ pub enum ImageGenReserveOutcome {
 }
 
 impl Store {
-    /// 原子检查并预占每日生图配额（全站共享硬顶）与单人冷却；
-    /// 仅在私聊且发信人为主人时跳过单人冷却，但仍严格遵守每日张数硬顶防预算超支。
+    /// 原子检查并预占生图配额：
+    /// - 主人（`is_owner=true`）在私聊与群聊均完全豁免单人冷却与每日张数上限，且不挤占其他群友的公用日上限，仅计入 `image_gen_calls` 账单统计；
+    /// - 非主人受全站公用每日上限（`image_gen_public_calls < daily_limit`）与单人冷却约束。
     pub fn try_reserve_image_gen_slot(
         &self,
         scope: &str,
         sender_id: &str,
-        bypass_user_cooldown: bool,
+        is_owner: bool,
         daily_limit: u64,
         cooldown_secs: i64,
         now_ts: i64,
     ) -> Result<ImageGenReserveOutcome, StoreError> {
-        if daily_limit == 0 {
-            return Ok(ImageGenReserveOutcome::DailyLimitReached { used: 0, limit: 0 });
-        }
         let day = self.day_key(now_ts);
-        let cd_key = format!("image_gen:{scope}:{sender_id}");
         let mut conn = lock_unpoisoned(&self.conn);
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
-        let used: u64 = tx
+        if is_owner {
+            inc_counter_tx(&tx, &day, "image_gen_calls", 1)?;
+            tx.commit()?;
+            return Ok(ImageGenReserveOutcome::Reserved(ImageGenReserveGuard {
+                cooldown_key: None,
+                reserve_ts: now_ts,
+                prev_cooldown_ts: None,
+                counted_public_quota: false,
+            }));
+        }
+
+        if daily_limit == 0 {
+            tx.commit()?;
+            return Ok(ImageGenReserveOutcome::DailyLimitReached { used: 0, limit: 0 });
+        }
+
+        let public_used: u64 = tx
             .query_row(
-                "SELECT value FROM daily_counters WHERE day_key = ?1 AND counter_key = 'image_gen_calls'",
+                "SELECT value FROM daily_counters WHERE day_key = ?1 AND counter_key = 'image_gen_public_calls'",
                 params![&day],
                 |r| r.get::<_, i64>(0),
             )
             .optional()?
             .unwrap_or(0)
             .max(0) as u64;
-        if used >= daily_limit {
+        if public_used >= daily_limit {
             tx.commit()?;
             return Ok(ImageGenReserveOutcome::DailyLimitReached {
-                used,
+                used: public_used,
                 limit: daily_limit,
             });
         }
 
+        let cd_key = format!("image_gen:{scope}:{sender_id}");
         let prev_cooldown_ts: Option<i64> = tx
             .query_row(
                 "SELECT last_ts FROM cooldowns WHERE cooldown_key = ?1",
@@ -61,7 +76,7 @@ impl Store {
                 |r| r.get(0),
             )
             .optional()?;
-        if !bypass_user_cooldown && cooldown_secs > 0 {
+        if cooldown_secs > 0 {
             if let Some(last_ts) = prev_cooldown_ts {
                 let elapsed = now_ts.saturating_sub(last_ts);
                 if elapsed < cooldown_secs {
@@ -74,6 +89,7 @@ impl Store {
         }
 
         inc_counter_tx(&tx, &day, "image_gen_calls", 1)?;
+        inc_counter_tx(&tx, &day, "image_gen_public_calls", 1)?;
         tx.execute(
             "INSERT INTO cooldowns (cooldown_key, last_ts) VALUES (?1, ?2)
              ON CONFLICT(cooldown_key) DO UPDATE SET last_ts = excluded.last_ts",
@@ -81,9 +97,10 @@ impl Store {
         )?;
         tx.commit()?;
         Ok(ImageGenReserveOutcome::Reserved(ImageGenReserveGuard {
-            cooldown_key: cd_key,
+            cooldown_key: Some(cd_key),
             reserve_ts: now_ts,
             prev_cooldown_ts,
+            counted_public_quota: true,
         }))
     }
 
@@ -93,7 +110,12 @@ impl Store {
         let mut conn = lock_unpoisoned(&self.conn);
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         dec_counter_tx(&tx, &day, "image_gen_calls", 1)?;
-        restore_cooldown_tx(&tx, &guard.cooldown_key, guard.prev_cooldown_ts)?;
+        if guard.counted_public_quota {
+            dec_counter_tx(&tx, &day, "image_gen_public_calls", 1)?;
+        }
+        if let Some(cd_key) = guard.cooldown_key.as_deref() {
+            restore_cooldown_tx(&tx, cd_key, guard.prev_cooldown_ts)?;
+        }
         tx.commit()?;
         Ok(())
     }

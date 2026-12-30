@@ -1,5 +1,5 @@
 use super::{ToolCallOutput, ToolExecutionContext};
-use crate::models::{GeneratedImageAttachment, Scene, TriggerKind};
+use crate::models::{GeneratedImageAttachment, TriggerKind};
 use crate::store::ImageGenReserveOutcome;
 use crate::util::lock_unpoisoned;
 use serde_json::{json, Value};
@@ -86,12 +86,11 @@ pub(super) async fn execute_generate_image(
         return ToolCallOutput::text(call_id, "（生图客户端未就绪，暂不可用）");
     };
 
-    let bypass_user_cd =
-        ctx.scene == Scene::Private && !ctx.cfg.owner_qq.is_empty() && ctx.sender_id == ctx.cfg.owner_qq;
+    let is_owner = !ctx.cfg.owner_qq.is_empty() && ctx.sender_id == ctx.cfg.owner_qq;
     let guard = match store.try_reserve_image_gen_slot(
         ctx.scope,
         ctx.sender_id,
-        bypass_user_cd,
+        is_owner,
         ctx.cfg.image_gen_daily_limit,
         ctx.cfg.image_gen_cooldown_seconds,
         ctx.now_ts,
@@ -102,16 +101,21 @@ pub(super) async fn execute_generate_image(
             return ToolCallOutput::text(
                 call_id,
                 format!(
-                    "（今日全群画图额度已用满 {used}/{limit} 张，请用自然俏皮的语气告诉对方今天画笔额度用完了、明天再画，切勿编造图片链接）"
+                    "（今日群友公用画图额度已达上限 {used}/{limit} 张；请用自然随和、略带俏皮的口吻婉拒对方，说明今天大家的画图份额已经画满、明天再来继续画，严禁生硬报系统错误码，也切勿编造图片链接）"
                 ),
             );
         }
         Ok(ImageGenReserveOutcome::CooldownActive { remaining_secs }) => {
             ctx.image_gen_used.store(false, Ordering::SeqCst);
+            let hint = if remaining_secs >= 60 {
+                format!("约 {} 分钟", (remaining_secs + 30) / 60)
+            } else {
+                format!("约 {remaining_secs} 秒")
+            };
             return ToolCallOutput::text(
                 call_id,
                 format!(
-                    "（对方刚画完不久，画图冷却还剩约 {remaining_secs} 秒，请自然提示稍等片刻再喊我画）"
+                    "（对方刚刚画过一张，个人画图冷却还剩{hint}；请用自然随和的口吻轻松婉拒一下，提醒对方先歇一会儿、过会儿再来喊你画，严禁生硬报系统错误码或假装已发图）"
                 ),
             );
         }

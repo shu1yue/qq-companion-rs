@@ -155,7 +155,7 @@ impl VcpClient {
         let (raw_text, mut total_usage, generated_images) = match self
             .run_completion_loop(
                 &endpoint, &route, &registry, fixed_tool_schemas, &mut messages,
-                &mut allowed_fetch_urls, msg.scene, &msg.sender_id, &scope, trigger, pin_ctx,
+                &mut allowed_fetch_urls, &msg.sender_id, &scope, trigger, pin_ctx,
                 max_rounds, has_uninspected_media_ref, quoted_message_summary,
                 group_context_block, private_history, images, started_at, overall_budget,
             )
@@ -297,7 +297,6 @@ impl VcpClient {
         fixed_tool_schemas: Option<Vec<serde_json::Value>>,
         messages: &mut Vec<ChatMessage>,
         allowed_fetch_urls: &mut HashSet<String>,
-        scene: Scene,
         sender_id: &str,
         scope: &str,
         trigger: TriggerKind,
@@ -403,7 +402,7 @@ impl VcpClient {
                 messages.push(ChatMessage::assistant_tool_calls(String::new(), tool_calls.clone()));
                 let mut outputs = self
                     .execute_tool_round(
-                        registry, tool_calls, scene, sender_id, scope, trigger, allowed_fetch_urls,
+                        registry, tool_calls, sender_id, scope, trigger, allowed_fetch_urls,
                         quoted_message_summary, group_context_block, private_history, images,
                         &image_gen_used, &generated_images, started_at, overall_budget,
                     )
@@ -444,7 +443,6 @@ impl VcpClient {
         &self,
         registry: &ToolRegistry,
         tool_calls: Vec<AssistantToolCall>,
-        scene: Scene,
         sender_id: &str,
         scope: &str,
         trigger: TriggerKind,
@@ -479,7 +477,6 @@ impl VcpClient {
             video_relay: self.video_relay.as_ref(),
             store: self.store.as_ref(),
             ws_hub: self.ws_hub.as_ref(),
-            scene,
             sender_id,
             scope,
             trigger,
