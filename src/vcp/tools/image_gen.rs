@@ -1,10 +1,48 @@
 use super::{ToolCallOutput, ToolExecutionContext};
 use crate::models::{GeneratedImageAttachment, TriggerKind};
-use crate::store::ImageGenReserveOutcome;
+use crate::store::{ImageGenReserveGuard, ImageGenReserveOutcome, Store};
 use crate::util::lock_unpoisoned;
 use serde_json::{json, Value};
 use std::sync::atomic::Ordering;
 use tracing::warn;
+
+/// 取消安全（cancel-safe）生图配额守卫：
+/// 若 `generate_image_url().await` 在途被外层 `tokio::time::timeout` 取消或提前返回，
+/// 只要尚未 `commit()` 移交至外发队列，`Drop` 就会自动执行 SQLite 退款与冷却还原，杜绝白扣计数。
+struct PendingImageGenGuard<'a> {
+    store: &'a Store,
+    guard: Option<ImageGenReserveGuard>,
+}
+
+impl<'a> PendingImageGenGuard<'a> {
+    fn new(store: &'a Store, guard: ImageGenReserveGuard) -> Self {
+        Self {
+            store,
+            guard: Some(guard),
+        }
+    }
+
+    fn commit(mut self) -> ImageGenReserveGuard {
+        self.guard
+            .take()
+            .expect("PendingImageGenGuard committed more than once")
+    }
+
+    fn refund_now(mut self) {
+        if let Some(g) = self.guard.take() {
+            let _ = self.store.refund_image_gen_slot(&g);
+        }
+    }
+}
+
+impl Drop for PendingImageGenGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(g) = self.guard.take() {
+            let _ = self.store.refund_image_gen_slot(&g);
+            warn!("generate_image 执行被超时或任务取消中断，已通过 RAII 守卫自动退还生图配额");
+        }
+    }
+}
 
 pub(super) fn generate_image_schema() -> Value {
     json!({
@@ -73,7 +111,7 @@ pub(super) async fn execute_generate_image(
     if ctx.image_gen_used.swap(true, Ordering::SeqCst) {
         return ToolCallOutput::text(
             call_id,
-            "（本轮已经生成过一张图片，单次回复最多出一张图，请直接结合已生成的图回复）",
+            "（本轮已经调用过一次 generate_image，单次回复最多尝试生图一次；请直接结合已有结果或坦诚说明情况回复群友，严禁重复重试或假装已发图）",
         );
     }
 
@@ -138,12 +176,13 @@ pub(super) async fn execute_generate_image(
         }
     }
 
+    let pending_guard = PendingImageGenGuard::new(store, guard);
     match crate::image_gen::generate_image_url(api_http, ctx.cfg, prompt, aspect_ratio, &refs).await
     {
         Ok(out) => {
             lock_unpoisoned(ctx.generated_images).push(GeneratedImageAttachment {
                 image_url: out.image_url,
-                guard,
+                guard: pending_guard.commit(),
             });
             let mode_label = if out.input_images > 0 {
                 format!("基于 {} 张参考图改图", out.input_images)
@@ -161,15 +200,53 @@ pub(super) async fn execute_generate_image(
             )
         }
         Err(err) => {
-            let _ = store.refund_image_gen_slot(&guard);
-            ctx.image_gen_used.store(false, Ordering::SeqCst);
+            pending_guard.refund_now();
             warn!(error = %err, "generate_image 调用失败，已退还生图配额");
             ToolCallOutput::text(
                 call_id,
                 format!(
-                    "（生图失败且未扣今日额度：{err}；请坦诚自然告知对方这次没画出来或触发了画面审核，严禁假装已经发图）"
+                    "（生图失败且未扣今日额度：{err}；本轮请勿重复调用 generate_image，请直接坦诚自然告知对方这次没画出来或触发了画面审核、稍后再试，严禁假装已经发图）"
                 ),
             )
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+    use tempfile::TempDir;
+
+    #[tokio::test]
+    async fn pending_guard_refunds_quota_and_cooldown_when_cancelled_mid_flight() {
+        let tmp = TempDir::new().unwrap();
+        let store = Store::open(tmp.path(), 8).unwrap();
+        let now_ts = chrono::Utc::now().timestamp();
+
+        let guard = match store
+            .try_reserve_image_gen_slot("group_70001", "20001", false, 1, 180, now_ts)
+            .unwrap()
+        {
+            ImageGenReserveOutcome::Reserved(g) => g,
+            other => panic!("expected Reserved, got {other:?}"),
+        };
+        assert_eq!(store.metrics_snapshot(now_ts).unwrap().image_gen_calls, 1);
+
+        let timed = tokio::time::timeout(Duration::from_millis(50), async {
+            let _pending = PendingImageGenGuard::new(&store, guard);
+            tokio::time::sleep(Duration::from_secs(10)).await;
+        })
+        .await;
+        assert!(timed.is_err(), "应当触发外层超时取消");
+
+        assert_eq!(store.metrics_snapshot(now_ts).unwrap().image_gen_calls, 0);
+        let retry_slot = store
+            .try_reserve_image_gen_slot("group_70001", "20001", false, 1, 180, now_ts + 5)
+            .unwrap();
+        assert!(
+            matches!(retry_slot, ImageGenReserveOutcome::Reserved(_)),
+            "取消退款后非主人应可立即重新预占，不残留 180s 假冷却或假配额"
+        );
     }
 }

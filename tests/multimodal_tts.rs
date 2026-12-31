@@ -1801,3 +1801,154 @@ async fn test_v1121_qwen_image_gen_edit_quota_and_guards() {
         qq_companion_rs::store::ImageGenReserveOutcome::CooldownActive { remaining_secs: 170 }
     );
 }
+
+#[tokio::test]
+async fn test_v41030_image_gen_no_double_retry_and_last_round_hallucination_guard() {
+    use std::collections::VecDeque;
+    use std::sync::atomic::AtomicUsize;
+
+    let scripted_replies: Arc<Mutex<VecDeque<Value>>> = Arc::new(Mutex::new(VecDeque::new()));
+    let seen_vcp_reqs: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let img_gen_hits = Arc::new(AtomicUsize::new(0));
+
+    let vcp_q = scripted_replies.clone();
+    let vcp_seen = seen_vcp_reqs.clone();
+    let img_hits = img_gen_hits.clone();
+    let mock_app = Router::new()
+        .route(
+            "/v1/chat/completions",
+            post(move |Json(body): Json<Value>| {
+                let q = vcp_q.clone();
+                let seen = vcp_seen.clone();
+                async move {
+                    seen.lock().unwrap().push(body);
+                    let msg = q
+                        .lock()
+                        .unwrap()
+                        .pop_front()
+                        .unwrap_or_else(|| json!({ "role": "assistant", "content": "ok" }));
+                    Json(json!({
+                        "choices": [{ "message": msg }],
+                        "usage": { "prompt_tokens": 120, "completion_tokens": 30 }
+                    }))
+                }
+            }),
+        )
+        .route(
+            "/v1/image-gen",
+            post(move |_body: Json<Value>| {
+                let hits = img_hits.clone();
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    (
+                        axum::http::StatusCode::BAD_GATEWAY,
+                        Json(json!({ "code": "Busy", "message": "upstream busy" })),
+                    )
+                }
+            }),
+        )
+        .route(
+            "/v1/tavily/search",
+            post(|| async {
+                Json(json!({
+                    "results": [{
+                        "title": "角色设定资料",
+                        "url": "https://example.com/char",
+                        "content": "绿发龙角宅女角色设定"
+                    }]
+                }))
+            }),
+        );
+
+    let mock_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = mock_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(mock_listener, mock_app).await;
+    });
+
+    let tmp = TempDir::new().unwrap();
+    let base_v1 = format!("http://{mock_addr}/v1");
+    let mut cfg = make_test_config(&tmp, base_v1.clone(), base_v1);
+    cfg.enable_web_search = true;
+    cfg.tavily_api_key = "test-tavily-key".to_string();
+    cfg.tavily_endpoint = format!("http://{mock_addr}/v1/tavily/search");
+    cfg.enable_image_gen = true;
+    cfg.image_gen_model = "qwen-image-3.5".to_string();
+    cfg.image_gen_endpoint = format!("http://{mock_addr}/v1/image-gen");
+    cfg.image_gen_daily_limit = 5;
+    cfg.image_gen_cooldown_seconds = 180;
+    cfg.group_daily_limit = 20;
+    cfg.model_call_daily_limit = 20;
+    cfg.group_debounce_ms = 0;
+    cfg.user_cooldown_seconds = 0;
+    cfg.enable_dynamic_sleep = false;
+
+    let t0 = chrono::Utc::now().timestamp();
+    let store = Store::open(&cfg.data_dir, cfg.timezone_offset_hours).unwrap();
+    let svc = BridgeService::new(cfg.clone(), store.clone())
+        .unwrap()
+        .with_test_hooks(
+            Arc::new(move || t0),
+            Arc::new(|_| Some(0.01)),
+            Duration::from_secs(2),
+        );
+    let addr = spawn_bridge(svc).await;
+    let mut ws = connect_test_ws(addr, &cfg.onebot_token, 9989).await;
+
+    {
+        let mut q = scripted_replies.lock().unwrap();
+        q.push_back(json!({
+            "role": "assistant", "content": "",
+            "tool_calls": [{ "id": "call_fail_1", "type": "function", "function": { "name": "generate_image", "arguments": "{\"prompt\":\"第一回尝试\"}" } }]
+        }));
+        q.push_back(json!({
+            "role": "assistant", "content": "",
+            "tool_calls": [{ "id": "call_fail_2", "type": "function", "function": { "name": "generate_image", "arguments": "{\"prompt\":\"第二回硬重试\"}" } }]
+        }));
+        q.push_back(json!({ "role": "assistant", "content": "画笔卡壳了，过会儿再试哈" }));
+    }
+    ws.send_event(json!({
+        "post_type": "message", "message_type": "group", "group_id": 70001,
+        "message_id": "v41030_no_double_retry", "user_id": 20001, "time": t0,
+        "sender": { "card": "阿甲" },
+        "message": [
+            { "type": "at", "data": { "qq": "10001" } },
+            { "type": "text", "data": { "text": " 帮我画张图" } }
+        ]
+    }));
+    let out1 = ws.recv_outbound().await;
+    assert!(out1.to_string().contains("卡壳"));
+    assert_eq!(img_gen_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(store.metrics_snapshot(t0).unwrap().image_gen_calls, 0);
+
+    seen_vcp_reqs.lock().unwrap().clear();
+    {
+        let mut q = scripted_replies.lock().unwrap();
+        for i in 1..=4 {
+            q.push_back(json!({
+                "role": "assistant", "content": "",
+                "tool_calls": [{
+                    "id": format!("call_ws_{i}"),
+                    "type": "function",
+                    "function": { "name": "web_search", "arguments": format!("{{\"query\":\"角色设定 {i}\"}}") }
+                }]
+            }));
+        }
+        q.push_back(json!({ "role": "assistant", "content": "设定我都查清楚啦，你再喊我一声我就直接动笔画" }));
+    }
+    ws.send_event(json!({
+        "post_type": "message", "message_type": "group", "group_id": 70001,
+        "message_id": "v41030_four_rounds_guard", "user_id": 20001, "time": t0 + 10,
+        "sender": { "card": "阿甲" },
+        "message": [
+            { "type": "at", "data": { "qq": "10001" } },
+            { "type": "text", "data": { "text": " 查一下设定再画角色" } }
+        ]
+    }));
+    let out2 = ws.recv_outbound().await;
+    assert!(out2.to_string().contains("再喊我一声"));
+    let reqs = seen_vcp_reqs.lock().unwrap();
+    assert_eq!(reqs.len(), 5);
+    let final_msgs = reqs[4]["messages"].to_string();
+    assert!(final_msgs.contains("生图防幻觉硬红线"));
+}

@@ -20,7 +20,7 @@ use chrono::Utc;
 use futures_util::future::join_all;
 use serde_json::json;
 use std::collections::HashSet;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -143,15 +143,16 @@ impl VcpClient {
             && (effective_text.contains("[媒体#M")
                 || quoted_message_summary.is_some_and(|q| q.contains("[媒体#M")));
 
-        // GroupRandom 限 1 轮，GroupFollowUp 默认 1 轮（深度思考放行 2 轮），杜绝追聊连环慢工具账单
-        let max_rounds = resolve_max_tool_rounds(has_fc_tools, trigger, route.ds_think_budget);
+        // GroupRandom 限 1 轮，GroupFollowUp 1~2 轮，GroupMention/Private 开生图时放宽至 4 轮防查完资料没轮次画图
+        let max_rounds = resolve_max_tool_rounds(has_fc_tools, registry.has_image_gen(), trigger, route.ds_think_budget);
 
         let mut allowed_fetch_urls = build_initial_url_allowlist(
             effective_text, quoted_message_summary, group_context_block, private_history,
         );
 
         let started_at = Instant::now();
-        let overall_budget = Duration::from_secs(self.cfg.model_timeout_seconds.max(60) + 30);
+        let budget_pad = if registry.has_image_gen() && matches!(trigger, TriggerKind::GroupMention | TriggerKind::PrivateChat) { 60 } else { 30 };
+        let overall_budget = Duration::from_secs(self.cfg.model_timeout_seconds.max(60) + budget_pad);
         let (raw_text, mut total_usage, generated_images) = match self
             .run_completion_loop(
                 &endpoint, &route, &registry, fixed_tool_schemas, &mut messages,
@@ -412,9 +413,12 @@ impl VcpClient {
                     && self.cfg.cache_mode == CacheMode::Explicit1h
                     && round == 0
                     && round + 1 < max_rounds;
+                let has_img_unused = registry.has_image_gen()
+                    && matches!(trigger, TriggerKind::GroupMention | TriggerKind::PrivateChat)
+                    && !image_gen_used.load(Ordering::Relaxed);
                 append_round_tool_results(
                     messages, allowed_fetch_urls, &mut total_usage, outputs,
-                    round + 1 == max_rounds, cache_last_tool_5m,
+                    round + 1 == max_rounds, has_img_unused, cache_last_tool_5m,
                 );
                 continue;
             }

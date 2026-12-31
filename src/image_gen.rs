@@ -9,7 +9,7 @@ use tracing::{info, warn};
 
 const IMAGE_GEN_JSON_MAX_BYTES: usize = 4 * 1024 * 1024;
 const IMAGE_GEN_DOWNLOAD_MAX_BYTES: usize = 10 * 1024 * 1024;
-const IMAGE_GEN_TIMEOUT_SECS: u64 = 65;
+const IMAGE_GEN_TIMEOUT_SECS: u64 = 95;
 const MAX_REFERENCE_IMAGES: usize = 3;
 
 #[derive(Debug, Clone)]

@@ -164,12 +164,13 @@ pub(super) fn should_enable_dashscope_thinking(
     DEEP_HINTS.iter().any(|kw| t.contains(kw))
 }
 
-/// 按触发类型与思考预算收敛最大工具轮次：
+/// 按触发类型、是否开启生图与思考预算收敛最大工具轮次：
 /// - `GroupRandom` 限 1 轮；
 /// - `GroupFollowUp` 默认 1 轮（仅显式深度思考预算 2048 放行 2 轮），杜绝追聊出现 3 轮 60s 慢账单；
-/// - `GroupMention` / `PrivateChat` 维持 3 轮。
+/// - `GroupMention` / `PrivateChat` 默认 3 轮，启用生图时放宽至 4 轮，避免“查完角色设定耗尽轮次导致空口交画”。
 pub(super) fn resolve_max_tool_rounds(
     has_fc_tools: bool,
+    has_image_gen: bool,
     trigger: TriggerKind,
     ds_think_budget: Option<u32>,
 ) -> usize {
@@ -185,7 +186,13 @@ pub(super) fn resolve_max_tool_rounds(
                 1
             }
         }
-        TriggerKind::GroupMention | TriggerKind::PrivateChat => 3,
+        TriggerKind::GroupMention | TriggerKind::PrivateChat => {
+            if has_image_gen {
+                4
+            } else {
+                3
+            }
+        }
     }
 }
 
@@ -307,11 +314,13 @@ mod tests {
             TriggerKind::GroupFollowUp,
             long_chat
         ));
-        assert_eq!(resolve_max_tool_rounds(false, TriggerKind::GroupMention, None), 0);
-        assert_eq!(resolve_max_tool_rounds(true, TriggerKind::GroupRandom, Some(2048)), 1);
-        assert_eq!(resolve_max_tool_rounds(true, TriggerKind::GroupFollowUp, Some(512)), 1);
-        assert_eq!(resolve_max_tool_rounds(true, TriggerKind::GroupFollowUp, Some(2048)), 2);
-        assert_eq!(resolve_max_tool_rounds(true, TriggerKind::GroupMention, Some(512)), 3);
-        assert_eq!(resolve_max_tool_rounds(true, TriggerKind::PrivateChat, None), 3);
+        assert_eq!(resolve_max_tool_rounds(false, true, TriggerKind::GroupMention, None), 0);
+        assert_eq!(resolve_max_tool_rounds(true, true, TriggerKind::GroupRandom, Some(2048)), 1);
+        assert_eq!(resolve_max_tool_rounds(true, true, TriggerKind::GroupFollowUp, Some(512)), 1);
+        assert_eq!(resolve_max_tool_rounds(true, true, TriggerKind::GroupFollowUp, Some(2048)), 2);
+        assert_eq!(resolve_max_tool_rounds(true, false, TriggerKind::GroupMention, Some(512)), 3);
+        assert_eq!(resolve_max_tool_rounds(true, true, TriggerKind::GroupMention, Some(512)), 4);
+        assert_eq!(resolve_max_tool_rounds(true, false, TriggerKind::PrivateChat, None), 3);
+        assert_eq!(resolve_max_tool_rounds(true, true, TriggerKind::PrivateChat, None), 4);
     }
 }

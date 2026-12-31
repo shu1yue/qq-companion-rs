@@ -156,6 +156,7 @@ fn is_disguised_slang_note(topic_key: &str, content: &str, peer_bot_names: &[Str
     ];
     const PEER_VERBS: &[&str] = &[
         "列出", "推荐", "建议", "澄清", "科普", "介绍", "整理", "透露", "解释", "预估", "表示",
+        "确认", "讨论", "认为", "指出", "评价", "爆料",
     ];
     const PRICE_CUES: &[&str] = &[
         "推荐", "年费", "按量付费", "拼单", "元/月", "元/", "美元", "流量", "套餐", "专线",
@@ -696,6 +697,40 @@ mod tests {
             &empty,
             &empty,
             &peers
+        ));
+
+        let peer_list = vec!["蓝猫Bot".to_string(), "grok".to_string()];
+        assert!(is_invalid_non_alias_note(
+            "黑话:Grok接Claude",
+            "蓝猫Bot确认某官方Grok Bot在复杂推理/写代码时后台会自动切换调用Claude模型。",
+            "Grok,Claude",
+            &empty,
+            &empty,
+            &peer_list
+        ));
+        assert!(is_invalid_non_alias_note(
+            "黑话:Imagine Image 2.0",
+            "阿甲与蓝猫Bot讨论认为Grok生图模型水平较低，盲测排名已跌出前十。",
+            "生图排名",
+            &empty,
+            &empty,
+            &peer_list
+        ));
+        assert!(!is_invalid_non_alias_note(
+            "黑话:蓝底猫猫",
+            "群友对蓝猫Bot的戏称，源自其头像为蓝底证件照风格。",
+            "蓝底猫猫",
+            &empty,
+            &empty,
+            &peer_list
+        ));
+        assert!(!is_invalid_non_alias_note(
+            "群梗:日历厂厂长",
+            "阿丙(QQ:20003)自称能决定假期，被蓝猫Bot调侃为“日历牌印厂厂长”，成为其新戏称。",
+            "日历厂厂长",
+            &empty,
+            &empty,
+            &peer_list
         ));
     }
 }

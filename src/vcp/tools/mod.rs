@@ -226,6 +226,7 @@ pub(super) fn append_round_tool_results(
     total_usage: &mut VcpUsage,
     outputs: Vec<ToolCallOutput>,
     is_last_tool_round: bool,
+    has_image_gen_unused: bool,
     cache_last_tool_5m: bool,
 ) {
     let last_idx = outputs.len().saturating_sub(1);
@@ -238,6 +239,11 @@ pub(super) fn append_round_tool_results(
             out.content.push_str(
                 "\n\n【系统硬性提示：本轮工具调用额度已全部用完，接下来将关闭所有搜索、查梗、读网页与点播工具。请立即整合上方已查到的全部线索直接给出完整、利落的最终答复；严禁输出“再确认下/稍等我继续查/我去核对一下”等未完成过渡语！】",
             );
+            if has_image_gen_unused {
+                out.content.push_str(
+                    "\n【生图防幻觉硬红线：本轮尚未调用 generate_image 且未产生任何图片；若对方要求你画图但查资料已占满轮次，严禁假装已经画好或发图，请坦诚说明已查清设定、让对方再发一句即可直接动笔出图！】",
+                );
+            }
         }
         if cache_last_tool_5m && idx == last_idx {
             messages.push(ChatMessage::tool_result_cached_5m(out.call_id, out.content));

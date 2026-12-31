@@ -530,13 +530,16 @@ pub(super) fn sanitize_episode_keywords(
 }
 
 fn strip_peer_ai_keyword_prefix(tok: &str) -> &str {
-    let trimmed = tok.trim();
+    let mut cleaned = tok.trim();
     for prefix in ["同行AI", "同行ai", "同行Ai", "同行aI"] {
-        if let Some(rest) = trimmed.strip_prefix(prefix) {
-            return rest.trim();
+        if let Some(rest) = cleaned.strip_prefix(prefix) {
+            cleaned = rest.trim();
+            break;
         }
     }
-    trimmed
+    cleaned.trim_matches(|c: char| {
+        c.is_whitespace() || matches!(c, ':' | '：' | '?' | '？' | '!' | '！')
+    })
 }
 
 /// 阶段胶囊关键词防“人名挤占”：
@@ -591,12 +594,12 @@ mod tests {
     #[test]
     fn sanitize_episode_keywords_strips_peer_ai_prefix_before_ban_check() {
         let out = sanitize_episode_keywords(
-            "雨爱二创,同行AI同行甲,同行AIgrok,同行AI,蓝原",
+            "雨爱二创,同行AI同行甲,同行AIgrok,同行AI:grok ？,:grok,同行AI：同行甲,同行AI,Re:Zero,蓝原",
             "小星",
             &["星宝".to_string()],
             &["同行甲".to_string(), "grok".to_string()],
         );
-        assert_eq!(out, "雨爱二创,蓝原");
+        assert_eq!(out, "雨爱二创,Re:Zero,蓝原");
     }
 
     #[test]
