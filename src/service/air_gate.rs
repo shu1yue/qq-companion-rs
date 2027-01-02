@@ -71,46 +71,26 @@ impl BridgeService {
         msg: &NormalizedMessage,
         step_ts: i64,
     ) -> bool {
-        if self
-            .store
-            .is_group_deep_sleeping(gid, step_ts)
-            .unwrap_or(false)
-        {
-            let _ = self.store.update_state(
-                &msg.dedup_key,
-                "filtered",
-                Some("group_deep_sleep"),
-                step_ts,
-            );
+        if self.store.is_group_deep_sleeping(gid, step_ts).unwrap_or(false) {
+            self.mark_air_filtered(&msg.dedup_key, "group_deep_sleep", step_ts);
             return false;
         }
         // 口头点名（name_matched）绝不被突发冷却/旁人防抖/在途锁秒杀，照常交 Jev 研判
         if !msg.name_matched {
+            if self.buffer.is_sender_ambient_muted(gid, &msg.sender_id, step_ts) {
+                self.mark_air_filtered(&msg.dedup_key, "sender_ambient_muted", step_ts);
+                return false;
+            }
             if self.buffer.is_in_burst_cooldown(gid, step_ts) {
-                let _ = self.store.update_state(
-                    &msg.dedup_key,
-                    "cooldown_blocked",
-                    Some("group_burst_cooldown"),
-                    step_ts,
-                );
+                let _ = self.store.update_state(&msg.dedup_key, "cooldown_blocked", Some("group_burst_cooldown"), step_ts);
                 return false;
             }
             if self.has_pending_batch_for_session(&msg.session_key()) {
-                let _ = self.store.update_state(
-                    &msg.dedup_key,
-                    "filtered",
-                    Some("another_speaker_debounce_in_flight"),
-                    step_ts,
-                );
+                self.mark_air_filtered(&msg.dedup_key, "another_speaker_debounce_in_flight", step_ts);
                 return false;
             }
             if self.session_mutex(&msg.session_key()).try_lock().is_err() {
-                let _ = self.store.update_state(
-                    &msg.dedup_key,
-                    "filtered",
-                    Some("group_reply_in_flight"),
-                    step_ts,
-                );
+                self.mark_air_filtered(&msg.dedup_key, "group_reply_in_flight", step_ts);
                 return false;
             }
         }
@@ -500,6 +480,10 @@ impl BridgeService {
             return None;
         }
         if verdict.prob_to_bot >= 0.62 && verdict.prob_peer_veto < 0.48 {
+            if !msg.name_matched && !is_reply_to_bot && ctx.in_hard_chime_cd {
+                self.mark_air_filtered(&msg.dedup_key, "jev_implicit_mention_cooldown", step_ts);
+                return None;
+            }
             let _ = self.store.update_state(&msg.dedup_key, "jev_implicit_mention", None, step_ts);
             // 未 @、未引用、未叫名字的纯语义猜测最高只走 GroupFollowUp（保留 <NO_REPLY> 退路），避免把群友泛泛吐槽逼成必答。
             return Some(if msg.name_matched {

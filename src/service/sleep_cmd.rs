@@ -439,6 +439,32 @@ fn strip_prefix_ignore_ascii_case<'a>(s: &'a str, prefix: &str) -> Option<&'a st
     }
 }
 
+/// 识别普通群友对机器人明确表达的驱赶/闭嘴短句（用于触发局部 20 分钟个人冷静退避，绝不越权关停全群）。
+pub fn is_non_owner_dismissal(raw_text: &str) -> bool {
+    let text = raw_text.trim();
+    if text.is_empty()
+        || text.chars().count() > 36
+        || text.contains('?')
+        || text.contains('？')
+    {
+        return false;
+    }
+    const DISCUSSION_EXCLUDES: [&str; 11] = [
+        "怎么", "为什么", "为啥", "是不是", "能不能", "觉得", "测试", "别吵架", "别吵了", "哈哈", "笑死",
+    ];
+    if DISCUSSION_EXCLUDES.iter().any(|w| text.contains(w)) {
+        return false;
+    }
+    const DISMISSAL_CUES: [&str; 17] = [
+        "闭嘴", "闭上嘴", "封住嘴", "嘴巴封住", "嘴封住", "封嘴", "一边玩去", "一边待着",
+        "一边凉快", "别吵", "少插嘴", "别插嘴", "别烦我", "别烦", "消停", "滚一边", "别说话",
+    ];
+    if DISMISSAL_CUES.iter().any(|c| text.contains(c)) {
+        return true;
+    }
+    text.contains('嘴') && (text.contains("封住") || text.contains("堵住"))
+}
+
 pub fn format_duration_cn(secs: i64) -> String {
     let s = secs.max(60);
     if s >= 86_400 {
@@ -573,5 +599,18 @@ mod tests {
                 target_group_id: None,
             })
         );
+    }
+
+    #[test]
+    fn non_owner_dismissal_matches_shutup_and_avoids_false_positives() {
+        assert!(is_non_owner_dismissal("小星帮我，把猫猫嘴巴封住1个小时"));
+        assert!(is_non_owner_dismissal("我有别的电脑一边玩去"));
+        assert!(is_non_owner_dismissal("闭嘴吧你"));
+        assert!(is_non_owner_dismissal("少插嘴"));
+        assert!(!is_non_owner_dismissal("你怎么闭嘴了？"));
+        assert!(!is_non_owner_dismissal("哈哈大家别吵架"));
+        assert!(!is_non_owner_dismissal("猫猫闭嘴哈哈"));
+        assert!(!is_non_owner_dismissal("我觉得闭嘴机制可以稍微柔和一点"));
+        assert!(!is_non_owner_dismissal("今天晚上吃什么火锅"));
     }
 }

@@ -231,6 +231,59 @@ impl GroupContextBuffer {
         st.last_peer_bot_chime_ts = now_ts;
     }
 
+    /// 普通群友对机器人明确表达驱赶/闭嘴时的局部冷静窗：
+    /// 不影响全群其他人，仅立即关闭与该发送者的追问窗，并在 `duration_secs` 内停止对其触发随机插话/隐式追问。
+    pub fn mute_sender_ambient(
+        &self,
+        group_id: &str,
+        sender_id: &str,
+        now_ts: i64,
+        duration_secs: i64,
+    ) {
+        if sender_id.is_empty() || duration_secs <= 0 {
+            return;
+        }
+        let mut guard = lock_unpoisoned(&self.followup);
+        let st = guard.entry(group_id.to_string()).or_default();
+        st.sender_ambient_mute_until.retain(|_, &mut until| until > now_ts);
+        let until = now_ts + duration_secs;
+        let entry = st
+            .sender_ambient_mute_until
+            .entry(sender_id.to_string())
+            .or_insert(0);
+        if until > *entry {
+            *entry = until;
+        }
+        if st.last_partner_id == sender_id {
+            st.active_until_ts = 0;
+            st.turns_used = 0;
+            st.window_opened_by_mention = false;
+            st.last_partner_id.clear();
+            st.followup_generation = st.followup_generation.wrapping_add(1);
+        }
+    }
+
+    pub fn is_sender_ambient_muted(&self, group_id: &str, sender_id: &str, now_ts: i64) -> bool {
+        if sender_id.is_empty() {
+            return false;
+        }
+        let guard = lock_unpoisoned(&self.followup);
+        guard
+            .get(group_id)
+            .and_then(|st| st.sender_ambient_mute_until.get(sender_id))
+            .is_some_and(|&until| now_ts < until)
+    }
+
+    pub fn clear_sender_ambient_mute(&self, group_id: &str, sender_id: &str) {
+        if sender_id.is_empty() {
+            return;
+        }
+        let mut guard = lock_unpoisoned(&self.followup);
+        if let Some(st) = guard.get_mut(group_id) {
+            st.sender_ambient_mute_until.remove(sender_id);
+        }
+    }
+
     pub fn is_in_random_chime_cooldown(
         &self,
         group_id: &str,
@@ -469,5 +522,21 @@ mod tests {
         assert_eq!(buf.followup_partner_id("g1", 110).as_deref(), Some("user_b"));
         assert!(buf.record_followup_silent_if_generation("g1", gen_b));
         assert!(buf.followup_partner_id("g1", 110).is_none());
+    }
+
+    #[test]
+    fn sender_ambient_mute_closes_own_followup_only_and_clears_on_reengage() {
+        let buf = GroupContextBuffer::new(30, 120, 8, "小伴侣");
+        buf.record_bot_reply(
+            "g1", "user_a", &["m1".into()], 100, 60, 2, 45, TriggerKind::GroupMention, true, false,
+        );
+        buf.mute_sender_ambient("g1", "user_a", 110, 1200);
+        assert!(buf.is_sender_ambient_muted("g1", "user_a", 120));
+        assert!(!buf.is_sender_ambient_muted("g1", "user_b", 120));
+        assert!(buf.followup_partner_id("g1", 120).is_none());
+        assert!(!buf.is_sender_ambient_muted("g1", "user_a", 1311));
+        buf.mute_sender_ambient("g1", "user_a", 1400, 1200);
+        buf.clear_sender_ambient_mute("g1", "user_a");
+        assert!(!buf.is_sender_ambient_muted("g1", "user_a", 1410));
     }
 }

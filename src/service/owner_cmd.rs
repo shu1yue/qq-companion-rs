@@ -491,4 +491,47 @@ impl BridgeService {
         }
         lines.join("\n")
     }
+
+    pub(super) fn apply_sender_dismissal_guard(
+        &self,
+        msg: &NormalizedMessage,
+        is_peer_bot: bool,
+        is_reply_to_bot: bool,
+        step_ts: i64,
+    ) -> bool {
+        let Some(gid) = msg.group_id.as_deref() else {
+            return false;
+        };
+        if is_peer_bot {
+            return false;
+        }
+        if msg.mention_bot || is_reply_to_bot || msg.name_matched {
+            let is_owner = !self.cfg.owner_qq.is_empty() && msg.sender_id == self.cfg.owner_qq;
+            if !is_owner && super::sleep_cmd::is_non_owner_dismissal(&msg.text) {
+                self.buffer.mute_sender_ambient(gid, &msg.sender_id, step_ts, 1200);
+                info!(
+                    msg_id = %msg.platform_message_id,
+                    sender_id = %msg.sender_id,
+                    "群友明确表达驱赶/闭嘴，立即静默退避并开启 20 分钟个人冷静期"
+                );
+                let _ = self.store.update_state(
+                    &msg.dedup_key,
+                    "filtered",
+                    Some("non_owner_dismissal_backoff"),
+                    step_ts,
+                );
+                return true;
+            }
+            self.buffer.clear_sender_ambient_mute(gid, &msg.sender_id);
+        } else if self.buffer.is_sender_ambient_muted(gid, &msg.sender_id, step_ts) {
+            let _ = self.store.update_state(
+                &msg.dedup_key,
+                "filtered",
+                Some("sender_ambient_muted"),
+                step_ts,
+            );
+            return true;
+        }
+        false
+    }
 }

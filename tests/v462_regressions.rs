@@ -3938,6 +3938,124 @@ async fn test_v1121_implicit_followup_presend_peer_yield_and_partner_at_other_cl
     assert!(!buf.is_followup_window_valid_for_sender("70001", "20001", t0 + 16, 3));
 }
 
+#[tokio::test]
+async fn test_v1124_implicit_mention_cooldown_and_non_owner_dismissal_backoff() {
+    let tmp = TempDir::new().unwrap();
+    let jev_url = common::spawn_static_jev_systemone(0.72, 0.10, 0.05, 0.82).await;
+
+    let grp_app = Router::new().route(
+        "/v1/chat/completions",
+        post(|| async {
+            Json(json!({
+                "choices": [{ "message": { "role": "assistant", "content": "收到啦，这句挺有意思" } }],
+                "usage": { "prompt_tokens": 180, "completion_tokens": 16 }
+            }))
+        }),
+    );
+    let grp_addr = spawn_http_router(grp_app).await;
+    let grp_url = format!("http://{grp_addr}/v1");
+
+    let mut cfg = make_test_config(&tmp, grp_url.clone(), grp_url);
+    cfg.jev_endpoint = jev_url;
+    cfg.jev_api_key = "sk-test-jev".to_string();
+    cfg.owner_qq = "88888".to_string();
+    cfg.group_debounce_ms = 0;
+    cfg.user_cooldown_seconds = 0;
+    cfg.group_followup_window_seconds = 60;
+    cfg.group_followup_max_turns = 0;
+    cfg.enable_dynamic_sleep = false;
+
+    let fake_now = Arc::new(AtomicI64::new(1_798_900_000));
+    let clock = fake_now.clone();
+    let store = Store::open(&cfg.data_dir, cfg.timezone_offset_hours).unwrap();
+    let svc = BridgeService::new(cfg.clone(), store.clone())
+        .unwrap()
+        .with_test_hooks(
+            Arc::new(move || clock.load(Ordering::SeqCst)),
+            Arc::new(|_| Some(0.01)),
+            Duration::from_secs(2),
+        );
+    let addr = spawn_bridge(svc).await;
+    let mut ws = connect_test_ws(addr, &cfg.onebot_token, 9631).await;
+
+    let t0 = fake_now.load(Ordering::SeqCst);
+    ws.send_event(json!({
+        "post_type": "message", "message_type": "group", "group_id": 70001,
+        "message_id": "v1124_init_at", "user_id": 20001, "time": t0,
+        "sender": { "card": "阿甲" },
+        "message": [
+            { "type": "at", "data": { "qq": "10001" } },
+            { "type": "text", "data": { "text": " 聊聊今天的新卡" } }
+        ]
+    }));
+    let first_reply = ws.recv_outbound().await;
+    assert_eq!(first_reply["action"], "send_group_msg");
+
+    fake_now.store(t0 + 30, Ordering::SeqCst);
+    ws.send_event(json!({
+        "post_type": "message", "message_type": "group", "group_id": 70001,
+        "message_id": "v1124_cd_blocked", "user_id": 20002, "time": t0 + 30,
+        "sender": { "card": "阿乙" },
+        "message": "4K分辨率这参数显存吃得消吗"
+    }));
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert_eq!(
+        store.get_ledger_state("group:70001:msg:v1124_cd_blocked").unwrap(),
+        Some(("filtered".to_string(), Some("jev_implicit_mention_cooldown".to_string())))
+    );
+
+    fake_now.store(t0 + 120, Ordering::SeqCst);
+    ws.send_event(json!({
+        "post_type": "message", "message_type": "group", "group_id": 70001,
+        "message_id": "v1124_dismiss", "user_id": 20001, "time": t0 + 120,
+        "sender": { "card": "阿甲" },
+        "message": [
+            { "type": "at", "data": { "qq": "10001" } },
+            { "type": "text", "data": { "text": " 帮我把猫猫嘴巴封住1个小时" } }
+        ]
+    }));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        store.get_ledger_state("group:70001:msg:v1124_dismiss").unwrap(),
+        Some(("filtered".to_string(), Some("non_owner_dismissal_backoff".to_string())))
+    );
+
+    fake_now.store(t0 + 420, Ordering::SeqCst);
+    ws.send_event(json!({
+        "post_type": "message", "message_type": "group", "group_id": 70001,
+        "message_id": "v1124_muted_a", "user_id": 20001, "time": t0 + 420,
+        "sender": { "card": "阿甲" },
+        "message": "下张跑4K 3840x2400试试"
+    }));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        store.get_ledger_state("group:70001:msg:v1124_muted_a").unwrap(),
+        Some(("filtered".to_string(), Some("sender_ambient_muted".to_string())))
+    );
+
+    ws.send_event(json!({
+        "post_type": "message", "message_type": "group", "group_id": 70001,
+        "message_id": "v1124_other_b", "user_id": 20002, "time": t0 + 425,
+        "sender": { "card": "阿乙" },
+        "message": "今天晚饭吃火锅还是烤肉好呀"
+    }));
+    let b_reply = ws.recv_outbound().await;
+    assert_eq!(b_reply["action"], "send_group_msg");
+
+    fake_now.store(t0 + 550, Ordering::SeqCst);
+    ws.send_event(json!({
+        "post_type": "message", "message_type": "group", "group_id": 70001,
+        "message_id": "v1124_reengage_a", "user_id": 20001, "time": t0 + 550,
+        "sender": { "card": "阿甲" },
+        "message": [
+            { "type": "at", "data": { "qq": "10001" } },
+            { "type": "text", "data": { "text": " 出来帮忙看看这个配置" } }
+        ]
+    }));
+    let a_back = ws.recv_outbound().await;
+    assert_eq!(a_back["action"], "send_group_msg");
+}
+
 
 
 

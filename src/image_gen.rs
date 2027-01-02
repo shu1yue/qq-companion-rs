@@ -113,7 +113,7 @@ pub async fn generate_image_url(
         "parameters": {
             "size": size,
             "n": 1,
-            "prompt_extend": true,
+            "prompt_extend": false,
             "watermark": false
         }
     });

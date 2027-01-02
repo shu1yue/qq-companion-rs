@@ -133,6 +133,9 @@ impl BridgeService {
         if self.handle_explicit_at_other_or_meta_guard(&msg, ctx.is_reply_to_bot, step_ts) {
             return;
         }
+        if self.apply_sender_dismissal_guard(&msg, is_peer_bot, ctx.is_reply_to_bot, step_ts) {
+            return;
+        }
 
         self.dispatch_or_queue_trigger(
             msg,

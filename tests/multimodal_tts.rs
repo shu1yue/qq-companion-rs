@@ -1649,6 +1649,7 @@ async fn test_v1121_qwen_image_gen_edit_quota_and_guards() {
     assert_eq!(out_txt["params"]["message"][0]["type"], "text");
     assert_eq!(out_img["params"]["message"][0]["type"], "image");
     assert_eq!(store.metrics_snapshot(t0).unwrap().image_gen_calls, 1);
+    assert_eq!(img_gen_reqs.lock().unwrap()[0]["parameters"]["prompt_extend"], false);
 
     {
         let mut q = scripted_replies.lock().unwrap();
@@ -1951,4 +1952,6 @@ async fn test_v41030_image_gen_no_double_retry_and_last_round_hallucination_guar
     assert_eq!(reqs.len(), 5);
     let final_msgs = reqs[4]["messages"].to_string();
     assert!(final_msgs.contains("生图防幻觉硬红线"));
+    let tools_json = reqs[0]["tools"].to_string();
+    assert!(tools_json.contains("轻薄涂") && tools_json.contains("半厚涂"));
 }

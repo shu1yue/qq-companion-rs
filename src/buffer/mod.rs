@@ -51,6 +51,7 @@ pub(super) struct GroupFollowUpState {
     pub(super) bot_message_ids: VecDeque<String>,
     pub(super) recent_random_img_hashes: HashMap<String, i64>,
     pub(super) sender_at_other_ts: HashMap<String, i64>,
+    pub(super) sender_ambient_mute_until: HashMap<String, i64>,
 }
 
 #[derive(Clone)]
