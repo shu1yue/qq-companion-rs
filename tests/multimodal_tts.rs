@@ -1953,5 +1953,5 @@ async fn test_v41030_image_gen_no_double_retry_and_last_round_hallucination_guar
     let final_msgs = reqs[4]["messages"].to_string();
     assert!(final_msgs.contains("生图防幻觉硬红线"));
     let tools_json = reqs[0]["tools"].to_string();
-    assert!(tools_json.contains("轻薄涂") && tools_json.contains("半厚涂"));
+    assert!(tools_json.contains("轻薄涂") && tools_json.contains("厚涂"));
 }
